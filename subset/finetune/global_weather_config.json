@@ -1,0 +1,27 @@
+{
+  "global_weather_map": {
+    "<PAD>": 0,
+    "<UNK>": 1,
+    "<GOOD_WX>": 2,
+    "+TSRA": 3,
+    "TSRA": 4,
+    "TS": 5,
+    "+SHRA": 6,
+    "+RA": 7,
+    "RASN": 8,
+    "RA": 9,
+    "PL": 10,
+    "DZ": 11,
+    "SN": 12,
+    "SG": 13,
+    "DS": 14,
+    "FG": 15,
+    "BR": 16,
+    "HZ": 17,
+    "DU": 18,
+    "SA": 19,
+    "SQ": 20
+  },
+  "num_weather_classes": 21,
+  "description": "统一的多机场多时段天气词表 (2025 + 2020)"
+}
