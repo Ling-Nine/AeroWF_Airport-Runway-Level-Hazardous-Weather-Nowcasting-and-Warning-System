@@ -60,6 +60,21 @@ def unified_train(config, Data):
             train_label = sample_batch[1]
         else:
             raise ValueError("DataLoader returned incorrect data format")
+
+        # 【修复】自动派生 exo_config。UnifiedSeries2Vec.__init__ 读取
+        # config['exo_config']，缺失时会把 use_exogenous 置为 False，
+        # 于是论文的核心模块"宏观上下文注入"(METAR)会被静默跳过，
+        # 训练出的权重里根本没有 exo_encoder。这里从数据集元信息补齐。
+        if not config.get('exo_config'):
+            try:
+                from Dataset.multi_airport_dataset import set_exo_config
+                ds = getattr(train_loader, 'dataset', None)
+                if ds is not None and getattr(ds, 'exo_categorical', None):
+                    set_exo_config(config, train_loader)
+                    logger.info("Derived exo_config from dataset: %s",
+                                config['exo_config'])
+            except Exception as err:  # pragma: no cover - defensive
+                logger.warning("Could not derive exo_config: %s", err)
         
         train_data = train_data.cpu().numpy() if hasattr(train_data, 'cpu') else train_data
         train_label = train_label.cpu().numpy() if hasattr(train_label, 'cpu') else train_label
@@ -100,7 +115,17 @@ def unified_train(config, Data):
     
     # Set model configuration
     config['Data_shape'] = data_shape
-    config['num_labels'] = int(max(train_label)) + 1
+    # 【修复】num_labels 原来取"单个 batch 里的 max(label)+1"，这既随机又危险：
+    # 若某 batch 恰好只有 label 2，分类头就只有 3 个输出，而同一批其他 batch
+    # 出现 label 17 时就会直接越界崩溃。改为按全量训练集推导，并优先使用数据
+    # 集声明的天气类别数。
+    ds = getattr(train_loader, 'dataset', None)
+    if ds is not None and hasattr(ds, 'y'):
+        observed = int(ds.y.max().item()) + 1
+        declared = getattr(ds, 'num_weather_classes', None)
+        config['num_labels'] = max(observed, int(declared)) if declared else observed
+    else:
+        config['num_labels'] = int(max(train_label)) + 1
     logger.info(f"Number of classes: {config['num_labels']}")
     
     # Create model
@@ -140,33 +165,41 @@ def unified_train(config, Data):
     if task_type == 'masked_recon':
         # Masked reconstruction task: evaluate reconstruction quality on test set
         # Simplified: h_F (Trend) + h_T (Residual) → decoder → temporal reconstruction
-        logger.info("\n" + "=" * 70)
-        logger.info("Evaluating masked reconstruction quality on test set...")
-        logger.info("  Data flow: x_masked → [encoder_T, encoder_F] → h_T + h_F → decoder → reconstruction")
-        logger.info("=" * 70)
-        
-        recon_metrics = trainer.evaluate_reconstruction(test_loader)
-        all_metrics.update(recon_metrics)
-        
-        logger.info(f"Test set reconstruction loss: {recon_metrics.get('test_recon_loss', 0):.4f}")
-        if 'recon_mse' in recon_metrics:
-            logger.info(f"Reconstruction MSE: {recon_metrics.get('recon_mse', 0):.4f}")
+        if test_loader is None:
+            logger.warning(
+                "No test split available - skipping reconstruction evaluation. "
+                "Provide *_test.npy files or pass a test_loader to enable it.")
+        else:
+            logger.info("\n" + "=" * 70)
+            logger.info("Evaluating masked reconstruction quality on test set...")
+            logger.info("  Data flow: x_masked → [encoder_T, encoder_F] → h_T + h_F → decoder → reconstruction")
+            logger.info("=" * 70)
+
+            recon_metrics = trainer.evaluate_reconstruction(test_loader)
+            all_metrics.update(recon_metrics)
+
+            logger.info(f"Test set reconstruction loss: {recon_metrics.get('test_recon_loss', 0):.4f}")
+            if 'recon_mse' in recon_metrics:
+                logger.info(f"Reconstruction MSE: {recon_metrics.get('recon_mse', 0):.4f}")
         
     elif task_type == 'pretrain':
         # Contrastive learning pre-training: perform linear probing evaluation
-        logger.info("\n" + "=" * 70)
-        logger.info("Evaluating downstream tasks (linear probing)...")
-        logger.info("=" * 70)
-        
-        lp_metrics = trainer.evaluate_linear_probe(test_loader, train_loader)
-        all_metrics['linear_probe_accuracy'] = lp_metrics['accuracy']
-        all_metrics['linear_probe_f1'] = lp_metrics['f1_macro']
-        
-        logger.info(f"Linear probe accuracy: {lp_metrics['accuracy']:.4f}")
-        logger.info(f"Linear probe F1: {lp_metrics['f1_macro']:.4f}")
+        if test_loader is None:
+            logger.warning("No test split available - skipping linear probing.")
+        else:
+            logger.info("\n" + "=" * 70)
+            logger.info("Evaluating downstream tasks (linear probing)...")
+            logger.info("=" * 70)
+
+            lp_metrics = trainer.evaluate_linear_probe(test_loader, train_loader)
+            all_metrics['linear_probe_accuracy'] = lp_metrics['accuracy']
+            all_metrics['linear_probe_f1'] = lp_metrics['f1_macro']
+
+            logger.info(f"Linear probe accuracy: {lp_metrics['accuracy']:.4f}")
+            logger.info(f"Linear probe F1: {lp_metrics['f1_macro']:.4f}")
         
         # Optional: fine-tuning
-        if config.get('do_finetune', True):
+        if config.get('do_finetune', True) and test_loader is not None:
             logger.info("\n" + "=" * 70)
             logger.info("Performing fine-tuning...")
             logger.info("=" * 70)
@@ -174,6 +207,11 @@ def unified_train(config, Data):
             finetune_metrics = _finetune(model, train_loader, val_loader, test_loader, config, device)
             all_metrics.update({f'finetune_{k}': v for k, v in finetune_metrics.items()})
     
+    # 记录参与训练的机场，供 _save_results 命名结果文件
+    _ds = getattr(train_loader, 'dataset', None)
+    if _ds is not None and getattr(_ds, 'airport_names', None):
+        config['_airport_names'] = list(_ds.airport_names)
+
     # Extract best metrics
     best_metrics = _extract_best_metrics(all_metrics, task_type)
     
@@ -271,7 +309,12 @@ def _extract_best_metrics(all_metrics, task_type):
 def _save_results(config, metrics):
     """Save training results to file."""
     output_dir = config.get('output_dir', './Results')
-    problem = config.get('problem', 'unknown')
+    # 【修复】多机场模式下 config['problem'] 从未被设置，结果文件会叫
+    # 'unknown_results.txt'。优先使用机场列表作为标识。
+    problem = config.get('problem')
+    if not problem or problem == 'unknown':
+        airports = config.get('_airport_names')
+        problem = '-'.join(airports) if airports else 'multi_airport'
     
     os.makedirs(output_dir, exist_ok=True)
     

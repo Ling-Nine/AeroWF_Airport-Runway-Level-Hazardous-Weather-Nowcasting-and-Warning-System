@@ -59,7 +59,7 @@ class UnifiedSeries2Vec(nn.Module):
         - Supports N_max dimension unified input
         - Node mask distinguishes valid/virtual nodes
         - Hierarchical aggregator uses masked-weighted aggregation
-    """
+    
     预训练任务:
         1. pretrain: 对比学习（距离学习）
         2. masked_recon: 掩码重建
@@ -292,7 +292,9 @@ class UnifiedSeries2Vec(nn.Module):
         
         # 外生变量融合
         exo_embed = None
-        if self.use_exogenous and (exo_categorical is not None or exo_continuous is not None):
+        # 【W1 修复】改用真值判断：空的 {} 不应被当作"提供了外生变量"，
+        # 否则会进入 exo_encoder 并返回 None，导致后续加法崩溃。
+        if self.use_exogenous and (bool(exo_categorical) or bool(exo_continuous)):
             exo_embed = self.exo_encoder(exo_categorical, exo_continuous)
             intermediate['exo_embed'] = exo_embed
             
@@ -561,7 +563,7 @@ class UnifiedSeries2Vec(nn.Module):
             'recon': loss.item(),
             'num_causal': num_causal,
             'num_random': num_random,
-            'has_exogenous': exo_categorical is not None or exo_continuous is not None
+            'has_exogenous': bool(exo_categorical) or bool(exo_continuous)
         }
         
         if return_all:
@@ -751,7 +753,7 @@ class UnifiedSeries2Vec(nn.Module):
             'num_random': num_random,
             'lambda_recon': lambda_recon,
             'lambda_contrast': lambda_contrast,
-            'has_exogenous': exo_categorical is not None or exo_continuous is not None
+            'has_exogenous': bool(exo_categorical) or bool(exo_continuous)
         }
         
         return total_loss, loss_dict
@@ -821,8 +823,17 @@ class UnifiedSeries2Vec(nn.Module):
     # ===================== 统一前向传播 =====================
     
     def forward(self, x, mode=None, exo_categorical=None, exo_continuous=None, **kwargs):
-        """统一前向传播接口"""
+        """统一前向传播接口
+
+        【W1 修复】原实现只把 node_mask 通过 **kwargs 透传给 masked_recon，
+        unified_pretrain / pretrain / classify 三个分支把它丢掉了。后果：
+          - 论文式 (2) 的掩码归一化聚合在训练时未生效（虚拟跑道参与聚合）；
+          - 物理距离 GT 对填充的虚拟跑道一起求平均；
+          - 重建损失未过滤虚拟节点。
+        这里统一 pop 出 node_mask 并显式传给所有分支。
+        """
         mode = mode or self.task_type
+        node_mask = kwargs.pop('node_mask', None)
         
         if mode == 'unified_pretrain':
             sdtw = kwargs.get('sdtw', None)
@@ -830,7 +841,8 @@ class UnifiedSeries2Vec(nn.Module):
                 x,
                 exo_categorical=exo_categorical,
                 exo_continuous=exo_continuous,
-                sdtw=sdtw
+                sdtw=sdtw,
+                node_mask=node_mask
             )
         elif mode == 'pretrain':
             # 重定向到 unified_pretrain
@@ -840,17 +852,18 @@ class UnifiedSeries2Vec(nn.Module):
                 x,
                 exo_categorical=exo_categorical,
                 exo_continuous=exo_continuous,
-                sdtw=sdtw
+                sdtw=sdtw,
+                node_mask=node_mask
             )
         elif mode == 'masked_recon':
             return self.masked_recon_forward(
                 x, exo_categorical=exo_categorical, 
-                exo_continuous=exo_continuous, **kwargs
+                exo_continuous=exo_continuous, node_mask=node_mask, **kwargs
             )
         elif mode == 'classify':
-            return self.classify(x, exo_categorical, exo_continuous)
+            return self.classify(x, exo_categorical, exo_continuous, node_mask=node_mask)
         else:
-            return self.classify(x, exo_categorical, exo_continuous)
+            return self.classify(x, exo_categorical, exo_continuous, node_mask=node_mask)
     
     # ===================== 辅助方法 =====================
     

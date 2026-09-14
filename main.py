@@ -93,7 +93,9 @@ def main():
             batch_size=config.get('batch_size', 8),
             N_max=config.get('N_max', 4),
             mix_ratio=config.get('mix_ratio', 'uniform'),
-            num_workers=config.get('num_workers', 0)
+            num_workers=config.get('num_workers', 0),
+            airport_list=config.get('airport_list'),
+            max_samples_per_airport=config.get('max_samples_per_airport')
         )
         
         Data = (train_loader, val_loader, test_loader)

@@ -12,6 +12,35 @@ import torch
 import torch.nn as nn
 
 
+def _pairwise_sdtw_matrix(x_flat: torch.Tensor, sdtw, chunk: int = 128) -> torch.Tensor:
+    """
+    批量计算 (B, B) 的 SoftDTW 距离矩阵，替代原 B×B Python 双重循环。
+
+    x_flat : (B, L, C)
+    sdtw   : 具备 (M, L, C) × (M, L, C) -> (M,) 逐元素语义的 SoftDTW 模块
+             （原 numba 实现与自研 torch 实现均满足）
+
+    按行分块以控制显存：每块构造 (chunk*B, L, C) 的配对。
+    若 sdtw 不支持批量输入，则回退到逐对循环，保证功能不退化为崩溃。
+    """
+    B, L, C = x_flat.shape
+    try:
+        out = x_flat.new_zeros(B, B)
+        for s in range(0, B, chunk):
+            e = min(s + chunk, B)
+            a = x_flat[s:e].unsqueeze(1).expand(-1, B, -1, -1).reshape((e - s) * B, L, C)
+            b = x_flat.unsqueeze(0).expand(e - s, -1, -1, -1).reshape((e - s) * B, L, C)
+            vals = sdtw(a, b)
+            out[s:e] = vals.reshape(e - s, B)
+        return out
+    except Exception:
+        dist_matrix = torch.zeros(B, B, device=x_flat.device, dtype=x_flat.dtype)
+        for i in range(B):
+            for j in range(B):
+                dist_matrix[i, j] = sdtw(x_flat[i:i + 1], x_flat[j:j + 1])
+        return dist_matrix
+
+
 class PhysicsDistanceComputer(nn.Module):
     """
     Physics Distance Computor for AeroWF with EMA Normalization.
@@ -135,11 +164,11 @@ class PhysicsDistanceComputer(nn.Module):
             x_flat = x_perm.reshape(B, T, N * C)
         
         if sdtw is not None:
-            # Use SoftDTW to compute pairwise sample distances
-            dist_matrix = torch.zeros(B, B, device=x.device, dtype=x.dtype)
-            for i in range(B):
-                for j in range(B):
-                    dist_matrix[i, j] = sdtw(x_flat[i:i+1], x_flat[j:j+1])
+            # 【W1 修复】原实现是 B×B 的 Python 双重循环逐对调用 SoftDTW，
+            # B=64 时每步 4096 次调用（实测 108 s/step），单卡不可行。
+            # 改为按行分块、一次性批量计算：每块内构造 (chunk*B, L, C) 的配对张量，
+            # 调用 SoftDTW 的 (M,L,C)×(M,L,C)→(M,) 逐元素语义，等价于原逐对结果。
+            dist_matrix = _pairwise_sdtw_matrix(x_flat, sdtw)
         else:
             # Alternative: use Euclidean distance as temporal distance
             x_flat_2d = x_flat.view(B, -1)

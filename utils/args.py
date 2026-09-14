@@ -103,6 +103,11 @@ parser.add_argument('--airport_list', type=str, default='ZBAA,ZSPD,ZBAD,ZSSS',
 parser.add_argument('--mix_ratio', type=str, default='uniform',
                     choices={'uniform', 'balanced'},
                     help='Multi-airport mixing strategy: uniform or balanced')
+parser.add_argument('--max_samples_per_airport', type=int, default=None,
+                    help='Cap training samples per airport (deterministic '
+                         'subsample). Useful for quick runs on the full '
+                         'Aero-Dataset files, which are 200-800 MB each. '
+                         'Default: use all samples.')
 
 parser.add_argument('--Training_mode', default='Unified', 
                     choices={'Pre_Training', 'Supervised', 'Unified'},
@@ -191,6 +196,10 @@ parser.add_argument('--finetune_lr', type=float, default=1e-4,
 
 parser.add_argument('--gpu', type=int, default=0, 
                     help='GPU index (-1 for CPU)')
+parser.add_argument('--num_workers', type=int, default=0,
+                    help='DataLoader worker processes (0 = main process). '
+                         'create_multi_airport_loaders accepts this, but it '
+                         'was previously not exposed on the command line.')
 parser.add_argument('--seed', default=1234, type=int, 
                     help='Random seed')
 parser.add_argument('--print_interval', type=int, default=10, 

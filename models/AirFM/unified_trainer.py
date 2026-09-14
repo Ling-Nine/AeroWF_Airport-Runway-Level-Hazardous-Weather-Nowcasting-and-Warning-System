@@ -47,12 +47,30 @@ try:
 except ImportError:
     SummaryWriter = None
 
+# 【W1 修复】原实现从 models.Series2Vec.* 导入，但该包在仓库中不存在，
+# 且文件实际位于 models.AirFM.*，导致 HAS_DTW 恒为 False、
+# 论文的 SoftDTW 时域距离从未生效（静默退化为欧氏距离）。
+# 另外 soft_dtw_cuda.py 依赖 numba，若环境缺少 numba 则仍会 ImportError，
+# 此时回退到自研的纯 torch 批量实现（w1/softdtw_torch.py），
+# 使 SoftDTW 分支在任何环境下都能被真正启用与对照。
+_SoftDTW_SOURCE = None
 try:
-    from models.Series2Vec.soft_dtw_cuda import SoftDTW
-    from models.Series2Vec.fft_filter import filter_frequencies
+    from models.AirFM.soft_dtw_cuda import SoftDTW
+    _SoftDTW_SOURCE = 'numba-cuda-reference'
+    try:
+        from models.AirFM.fft_filter import filter_frequencies
+    except ImportError:
+        filter_frequencies = None
     HAS_DTW = True
-except ImportError:
-    HAS_DTW = False
+except ImportError as _e:
+    _softdtw_import_error = _e
+    try:
+        from w1.softdtw_torch import SoftDTW
+        _SoftDTW_SOURCE = 'torch-batched'
+        filter_frequencies = None
+        HAS_DTW = True
+    except ImportError:
+        HAS_DTW = False
 
 logger = logging.getLogger('__main__')
 
@@ -143,17 +161,20 @@ class UnifiedTrainer:
         """创建学习率调度器（带Warmup）"""
         epochs = self.config.get('epochs', 100)
         min_lr = self.config.get('min_lr', 1e-6)
-        warmup_epochs = self.config.get('warmup_epochs', 3)  # 前3个epoch预热
+        base_lr = self.config.get('lr', 1e-3)
+        # 【W1 修复 · bug #10】原实现未约束 warmup 与 epochs 的关系：当 epochs <= warmup_epochs
+        # （例如 epochs=1）时余弦分支分母为 0，触发 ZeroDivisionError。
+        warmup_epochs = min(self.config.get('warmup_epochs', 3), max(0, epochs - 1))
         
         # 使用带Warmup的余弦退火
         def lr_lambda(epoch):
-            if epoch < warmup_epochs:
+            if warmup_epochs > 0 and epoch < warmup_epochs:
                 # 线性预热: 从 0.1x 增长到 1x
                 return 0.1 + 0.9 * epoch / warmup_epochs
             else:
                 # 余弦退火
-                progress = (epoch - warmup_epochs) / (epochs - warmup_epochs)
-                return max(min_lr / self.config.get('lr', 1e-3), 
+                progress = (epoch - warmup_epochs) / max(1, epochs - warmup_epochs)
+                return max(min_lr / base_lr,
                           0.5 * (1 + math.cos(math.pi * progress)))
         
         return torch.optim.lr_scheduler.LambdaLR(self.optimizer, lr_lambda)
@@ -585,7 +606,7 @@ class UnifiedTrainer:
             is_best = self._check_best(val_metrics, epoch)
             if is_best:
                 self.save_checkpoint(epoch, is_best=True)
-                logger.info(f"✓ 保存最佳模型")
+                logger.info("[OK] 保存最佳模型")
             
             # 早停
             if self.patience_counter >= self.patience:
@@ -600,14 +621,28 @@ class UnifiedTrainer:
         total_time = time.time() - start_time
         logger.info("=" * 70)
         logger.info(f"训练完成! 总时间: {total_time/60:.2f} 分钟")
+
+        # 【修复】没有验证集时，best_model.pth 永远不会被写出（因为 _check_best
+        # 依赖 val_metrics）。这会让"训练成功但拿不到权重"，后续 ONNX 导出和
+        # 推理都无从谈起。此处兜底保存一份 best_model.pth。
+        if not os.path.exists(os.path.join(self.save_dir, 'best_model.pth')):
+            self.save_checkpoint(num_epochs - 1, is_best=True)
+            logger.info(
+                "[OK] 无验证集，已将最后一轮权重另存为 best_model.pth: %s",
+                os.path.join(self.save_dir, 'best_model.pth'))
+        else:
+            logger.info("[OK] 最佳模型: %s",
+                        os.path.join(self.save_dir, 'best_model.pth'))
         
         # 在测试集上评估
-        if test_loader:
+        if test_loader is not None:
             logger.info("在测试集上评估最佳模型...")
             self.load_checkpoint('best_model.pth')
             test_metrics = self.evaluate(test_loader)
             logger.info(f"测试结果: {test_metrics}")
             self.epoch_metrics.update({f'test_{k}': v for k, v in test_metrics.items()})
+        else:
+            logger.info("未提供测试集，跳过测试评估。")
         
         if self.writer:
             self.writer.close()
@@ -962,7 +997,7 @@ class UnifiedTrainer:
         self.scheduler.load_state_dict(checkpoint['scheduler_state_dict'])
         self.best_metric = checkpoint['best_metric']
         
-        logger.info(f"✓ 已加载检查点: {path}")
+        logger.info(f"[OK] 已加载检查点: {path}")
 
 
 class ContrastiveLoss(nn.Module):
@@ -1051,5 +1086,5 @@ if __name__ == '__main__':
     metrics = trainer.train(train_loader, test_loader, test_loader, num_epochs=3)
     
     print(f"\n最终指标: {metrics}")
-    print("\n✅ 测试通过!")
+    print("\n[OK] 测试通过!")
     print("=" * 70)
