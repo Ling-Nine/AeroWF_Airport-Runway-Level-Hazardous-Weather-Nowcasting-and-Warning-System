@@ -28,7 +28,9 @@ from __future__ import annotations
 import math
 import os
 from abc import ABC, abstractmethod
-from typing import Any, Dict, Iterator, List, Optional, Sequence
+from collections import deque
+from dataclasses import dataclass, field
+from typing import Any, Deque, Dict, Iterator, List, Optional, Sequence
 
 import numpy as np
 
@@ -407,39 +409,274 @@ class NpyWindowSource(WindowSource):
         }
 
 
-# --------------------------------------------------------------------- 预留：实时流
+# --------------------------------------------------------------------- 实时流
+
+
+@dataclass(frozen=True)
+class Observation:
+    """**一个时刻**的观测 —— 实时流的最小到达单元。
+
+    与 `Window` 的区别：`Window` 是 96 步的滑窗（模型输入），
+    `Observation` 只是它的一步。实时接入时，观测按 15 分钟节奏到达，
+    攒满 96 步才能形成一个可推理的窗口。
+
+    Attributes:
+        timestamp: 该时刻的时间戳
+        runway: (N_max, C) 的**物理量**（不是归一化值）；padding 槽位填 0
+        node_mask: (N_max,) bool，True = 真实跑道
+        num_runways: 真实跑道数
+        exo_categorical / exo_continuous: 同 `Window`
+        exo_continuous_physical: 连续量的物理量（阈值与归因必须用这个）
+        weather_label: 原始天气码（可选）
+    """
+
+    timestamp: np.datetime64
+    runway: np.ndarray                       # (N_max, C) 物理量
+    node_mask: np.ndarray                    # (N_max,) bool
+    num_runways: int
+    exo_categorical: Dict[str, int] = field(default_factory=dict)
+    exo_continuous: Dict[str, float] = field(default_factory=dict)
+    exo_continuous_physical: Dict[str, float] = field(default_factory=dict)
+    weather_label: int = -1
 
 
 class LiveStreamSource(WindowSource):
-    """实时观测流接入点（**未实现**）。
+    """实时观测流接入点 —— **已实现**。
 
-    预定的接入方式：由外部推送的 AWOS/METAR 片段在本地攒满 `seq_len` 后，
-    构造成与 `NpyWindowSource` 完全相同的 `Window` 对象。实现时只需复用
-    `_pad` / `_compute_risk` 与同一套 `ChannelMinMax`，上层无需改动。
+    实时系统的核心不是"模型跑得快"，而是"窗口怎么滑"。本类干三件事：
 
-    之所以先留空：系统其余部分已经只依赖 `WindowSource` 抽象，
-    接入实时流不会影响 `Predictor`、归因模块与看板。
+    1. **攒帧**：观测逐个 push 进定长环形缓冲；不足 `seq_len` 步时 `ready=False`，
+       一个窗口都产不出来（这与训练/评估口径一致：一个窗口必须正好 96 步）；
+    2. **滑窗**：缓冲满后，每来一个新观测就整体前移一步，产出**最新**的 `Window`；
+    3. **复用**：归一化、padding、风险阈值判定全部复用 `NpyWindowSource` 的同一套
+       逻辑（`ChannelMinMax` / `label_from_metar`），保证实时与离线口径完全一致 ——
+       否则线上线下两个分布，模型表现会莫名其妙地漂。
+
+    Args:
+        dataset_source: 已构建的 `NpyWindowSource`，用于复用它的归一化参数、
+            外生变量词表、跑道方位角与阈值。**实时源不应自己重新拟合归一化参数**。
+        seq_len: 一个窗口需要多少步（默认取 `dataset_source[0]` 的时间步数）
+        num_runways: 该机场的真实跑道数；None 表示由第一个观测推断
+        maxlen: 环形缓冲容量上限（默认 seq_len；留大一点便于保留历史）
+
+    Example:
+        >>> live = LiveStreamSource(dataset_source=offline_src, num_runways=3)
+        >>> for obs in observation_feed:
+        ...     w = live.push(obs)
+        ...     if w is not None:
+        ...         pred = predictor.predict_one(w)
     """
 
-    def __init__(self, *_, **__):
-        raise NotImplementedError(
-            "LiveStreamSource 尚未实现。请先用 NpyWindowSource 跑通链路；"
-            "接入实时流时按本类的 docstring 复用 _pad / _compute_risk 即可。"
-        )
+    def __init__(
+        self,
+        dataset_source: NpyWindowSource,
+        seq_len: Optional[int] = None,
+        num_runways: Optional[int] = None,
+        maxlen: Optional[int] = None,
+        icao: Optional[str] = None,
+    ):
+        if not isinstance(dataset_source, NpyWindowSource):
+            raise TypeError("dataset_source 必须是 NpyWindowSource（用于复用归一化参数与词表）")
+
+        self._ref = dataset_source
+        self._n_max = int(dataset_source.N_max)
+        self._num_runways = int(num_runways) if num_runways else 0
+        #: 本流所属机场。**必须显式给出**：参照数据源可能载入了多个机场，
+        #: 若取 `dataset_source[0].icao`，多机场时会把所有流都标成第一个机场，
+        #: 进而让跑道方位角、阈值口径全部错位。
+        if icao is None:
+            icao = dataset_source[0].icao
+        self._icao = str(icao).upper()
+
+        if seq_len is None:
+            w0 = dataset_source[0]
+            seq_len = int(w0.runway.shape[-2])
+        self._seq_len = int(seq_len)
+        self._maxlen = int(maxlen or self._seq_len)
+
+        self._times: Deque[np.datetime64] = deque(maxlen=self._maxlen)
+        self._steps: Deque[np.ndarray] = deque(maxlen=self._maxlen)          # (N_max, C) 物理量
+        self._cat: Deque[Dict[str, int]] = deque(maxlen=self._maxlen)
+        self._cont: Deque[Dict[str, float]] = deque(maxlen=self._maxlen)     # 标准化值
+        self._cont_phys: Deque[Dict[str, float]] = deque(maxlen=self._maxlen)
+        self._wlabel: Deque[int] = deque(maxlen=self._maxlen)
+        self._total = 0          # 累计接收观测数（含被挤出缓冲的）
+
+    # ------------------------------------------------------------------ 元信息
 
     @property
     def exo_config(self) -> Dict[str, Any]:
-        raise NotImplementedError
+        return self._ref.exo_config
 
     @property
     def N_max(self) -> int:
-        raise NotImplementedError
+        return self._n_max
+
+    @property
+    def seq_len(self) -> int:
+        return self._seq_len
+
+    @property
+    def num_runways(self) -> int:
+        return self._num_runways
+
+    @property
+    def ready(self) -> bool:
+        """缓冲是否已攒满一个窗口。"""
+        return len(self._steps) >= self._seq_len
+
+    @property
+    def buffered(self) -> int:
+        return len(self._steps)
+
+    @property
+    def total_received(self) -> int:
+        return self._total
 
     def __len__(self) -> int:
-        raise NotImplementedError
+        """实时源的长度 = 当前能产出的窗口数（未攒满时为 0）。"""
+        return self._total - self._seq_len + 1 if self.ready else 0
+
+    def reset(self) -> None:
+        """清空缓冲（重新开始一段流时用）。"""
+        for d in (self._times, self._steps, self._cat, self._cont, self._cont_phys, self._wlabel):
+            d.clear()
+        self._total = 0
+
+    # ------------------------------------------------------------------ 推流
+
+    def push(self, obs: Observation) -> Optional[Window]:
+        """推入一个观测。返回**最新**的 `Window`；缓冲未满时返回 None。"""
+        arr = np.asarray(obs.runway, dtype=np.float32)
+        if arr.ndim != 2 or arr.shape[0] != self._n_max:
+            raise ValueError(
+                f"观测的跑道张量形状应为 (N_max={self._n_max}, C)，收到 {arr.shape}"
+            )
+        if self._num_runways == 0:
+            self._num_runways = int(obs.num_runways)
+
+        self._times.append(np.datetime64(obs.timestamp))
+        self._steps.append(arr)
+        self._cat.append(dict(obs.exo_categorical))
+        self._cont.append(dict(obs.exo_continuous))
+        self._cont_phys.append(dict(obs.exo_continuous_physical))
+        self._wlabel.append(int(obs.weather_label))
+        self._total += 1
+
+        return self.latest_window()
+
+    def push_many(self, observations: Sequence[Observation]) -> Optional[Window]:
+        """批量推入（回填历史用）。返回最后一个观测产生的窗口。"""
+        out = None
+        for o in observations:
+            out = self.push(o)
+        return out
+
+    # ------------------------------------------------------------------ 产窗
+
+    def latest_window(self) -> Optional[Window]:
+        """由当前缓冲里**最近 `seq_len` 步**构造一个 `Window`。
+
+        完全复用离线路径：zero-padding → `ChannelMinMax.transform` → padding 槽位重新置零
+        → `label_from_metar` 算规则口径等级。这样实时与离线的归一化、标签口径一致。
+        """
+        if not self.ready:
+            return None
+
+        steps = list(self._steps)[-self._seq_len:]
+        runway_raw = np.stack(steps, axis=1)                     # (N_max, T, C)
+        num = self._num_runways
+        node_mask = np.zeros((self._n_max,), dtype=bool)
+        node_mask[:num] = True
+
+        normalized = (self._ref.normalizer.transform(runway_raw)
+                      if self._ref.normalizer is not None else runway_raw)
+        # 归一化会把 padding 的 0 映射成非 0，必须重新置零，否则虚拟跑道会污染聚合
+        if self._ref.normalizer is not None and num < self._n_max:
+            normalized[num:] = 0.0
+
+        last_cat = self._cat[-1]
+        last_cont = self._cont[-1]
+        last_phys = self._cont_phys[-1]
+
+        try:
+            headings = runway_headings(self._ref_icao(), num, warn_unverified=False)
+        except (KeyError, ValueError):
+            headings = None
+
+        risk_level, reasons = self._ref._compute_risk(
+            runway_raw, num, headings, last_cat, last_phys
+        )
+
+        return Window(
+            icao=self._ref_icao(),
+            index=max(0, self._total - 1),
+            timestamp=self._times[-1],
+            num_runways=num,
+            runway=normalized,
+            runway_raw=runway_raw,
+            node_mask=node_mask,
+            exo_categorical=dict(last_cat),
+            exo_continuous=dict(last_cont),
+            exo_continuous_physical=dict(last_phys),
+            weather_label=self._wlabel[-1],
+            risk_level=risk_level,
+            risk_reasons=reasons,
+        )
+
+    def _ref_icao(self) -> str:
+        """实时源所属机场（构造时显式指定，避免多机场时被参照源的第一条窗口带偏）。"""
+        return self._icao
 
     def __getitem__(self, idx: int) -> Window:
-        raise NotImplementedError
+        if idx != 0:
+            raise IndexError("实时源只暴露最新窗口（idx=0）")
+        w = self.latest_window()
+        if w is None:
+            raise IndexError(f"缓冲未满（{self.buffered}/{self._seq_len} 步），暂无窗口")
+        return w
 
     def describe(self) -> Dict[str, Any]:
-        raise NotImplementedError
+        return {
+            "source": "LiveStreamSource",
+            "icao": self._ref_icao(),
+            "seq_len": self._seq_len,
+            "buffered": self.buffered,
+            "ready": self.ready,
+            "total_received": self._total,
+            "windows_produced": len(self),
+            "num_runways": self._num_runways,
+            "latest_timestamp": str(self._times[-1])[:16] if self._times else None,
+            "normalizer": self._ref.normalizer is not None,
+            "note": "复用 NpyWindowSource 的归一化参数与阈值口径，保证线上线下一致。",
+        }
+
+
+def observations_from_window(w: Window) -> List[Observation]:
+    """把一个离线 `Window` 拆成 `seq_len` 个逐时刻观测。
+
+    用途：用真实历史数据驱动实时链路（回放模拟实时），
+    这样"实时"演示用的是**真观测**，不是编造的数字。
+
+    ⚠ **`Window.timestamp` 是窗口的「起点」**（数据已确认：`hour_sin/cos` 还原出的
+    第 0 步时刻 == timestamp 的小时；数据集 README 亦写明是 "Start timestamp"）。
+    故第 t 步的时刻 = `timestamp + t × 15min`。
+    早期版本按"终点"倒推（`timestamp - (T-1-t)×15min`），会让观测时刻整体偏一天。
+    """
+    T = w.runway_raw.shape[1]
+    step_min = 15
+    out: List[Observation] = []
+    for t in range(T):
+        ts = np.datetime64(w.timestamp) + np.timedelta64(t * step_min, "m")
+        out.append(Observation(
+            timestamp=ts,
+            runway=w.runway_raw[:, t, :].copy(),
+            node_mask=w.node_mask.copy(),
+            num_runways=w.num_runways,
+            exo_categorical=dict(w.exo_categorical),
+            exo_continuous=dict(w.exo_continuous),
+            exo_continuous_physical=dict(w.exo_continuous_physical),
+            weather_label=w.weather_label,
+        ))
+    return out
+

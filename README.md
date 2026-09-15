@@ -29,23 +29,56 @@ aic/
 ├── system/                   ── 编排与呈现
 │   ├── pipeline.py             WarningPipeline（批量 / 回放 / 时延统计）
 │   └── risk.py                 等级渲染、时间轴、等级切换点
+├── web/                      ── 可视化看板（零第三方依赖）
+│   ├── __main__.py             python -m aic.web 入口
+│   ├── server.py               标准库 http.server 路由 + 静态文件 + SSE
+│   ├── state.py                帧索引 / 预测缓存 / 快照构建（契约→UI 的翻译层）
+│   ├── live.py                 LiveFeed 推送器 + SSE 订阅中心（实时模式）
+│   └── static/                 原生 HTML/CSS/JS 看板（无构建、无 CDN）
 └── eval/metrics.py           CSI / FAR / POD / ECE
 
 scripts/train.py              训练
-scripts/demo.py               演示入口
+scripts/demo.py               演示入口（终端）
+scripts/run_dashboard.ps1     看板一键启动器（环境/数据/端口自检 + 参数拼装）
+scripts/probe_fields.py       看板字段自检（只读）
+scripts/fit_bounds.py         从训练集拟合归一化 bounds（完整数据集上建议重跑）
+scripts/capture_ui.mjs        无头浏览器抓图 + 页面自检（需 node，仅验收用）
 tests/test_interfaces.py      32 项接口与数值测试（不依赖数据文件）
+docs/UI设计.md                看板设计基线（信息架构 / 视觉系统 / 字段映射 / 实时流）
+dashboard.bat                 启动器入口（双击即可）
 ```
 
 ---
 
 ## 快速开始
 
-> ⚠️ **必须用 `py`，不要用 `python`。**
-> 本机 `python` 是 3.8 + numpy 1.22，**读不了这份数据**（npy 是 numpy 2.x 序列化的，
-> 会报 `No module named 'numpy._core'`）。`py` 是 3.13 + numpy 2.3.1，可以。
+> ⚠️ **必须用 `python`，不要用 `py`。**
+> 本机 `python` 是 3.11.9 + numpy 2.4.1 + torch 2.14.0（可用），
+> 而 `py` 是 3.14 且**没有 torch**（README 早期的"必须用 py"在本机已失效）。
 >
 > ⚠️ **在 PowerShell 里请逐行执行，不要把整段连同 `\` 续行一起粘贴。**
 > 反斜杠续行是 bash 语法，PowerShell 会把下一行当成新命令。
+
+### 最省事：一键启动器
+
+```powershell
+.\dashboard.bat                      # 完整数据集 + 回放，自动选端口并开浏览器
+.\dashboard.bat -Check               # 只体检环境与数据，不启动
+.\dashboard.bat -Help                # 全部参数与危险帧坐标
+.\dashboard.bat -Mode live -LiveRate 30 -Airport ZBAD -From 400   # 实时演示
+.\dashboard.bat -Mode live -LiveRate 900 -Airport ZBAD -From 400  # 1:1 真实节奏
+.\dashboard.bat -Profile subset -Limit 40                         # 抽样子集联调
+```
+
+启动器（`dashboard.bat` → `scripts/run_dashboard.ps1`）自动完成：
+
+- **挑解释器**：逐个验证 `torch` 是否可用（本机 `py` 是 3.14 无 torch，会自动跳过并用 `python`）；
+- **探测完整数据集**：按目录结构找（不写死 git-annex 的内容哈希），可用环境变量 `AIC_FULL_DATA` 覆盖；
+- **自动切归一化参数**：完整数据集用 `weights/bounds_full.json`，子集用 `weights/bounds.json`；
+- **端口占用顺延**、控制台 UTF-8（避免中文乱码）、打印本次实际使用的配置与三个访问地址
+  （回放 / 实时 / 深链），并把完整命令行回显出来便于复现与写进测试报告。
+
+等价的手工命令（想了解底层时看这段）：
 
 ```bash
 # 0) 依赖
@@ -60,9 +93,99 @@ py scripts/demo.py --data_dir subset/finetune --split val --checkpoint weights/r
 # 3) 只看链路是否通（随机权重，输出无意义）
 py scripts/demo.py --data_dir subset/finetune --limit 5
 
-# 4) 跑测试
+# 4) 打开可视化看板（浏览器，1920×1080 优先）
+python -m aic.web --data_dir subset/finetune --split test --checkpoint weights/risk_best.pth --port 8848
+#    然后访问 http://127.0.0.1:8848/
+#    深链直接跳帧（index 是机场内序号 0~99）：http://127.0.0.1:8848/?icao=ZBAD&i=25
+#    直接进实时模式（录屏用）：http://127.0.0.1:8848/?mode=live&icao=ZBAD
+
+# 5) 看板字段自检（只读，确认数据契约与 UI 映射无遗漏）
+py scripts/probe_fields.py --data_dir subset/finetune --split test
+
+# 6) 跑测试
 py -m pytest tests -q
 ```
+
+### 看板的两种模式
+
+| 模式 | 数据驱动方式 | 用途 |
+|---|---|---|
+| **回放** | 按帧拉取 `/api/snapshot`，键盘逐帧 | 挑危险窗口、录屏主线 |
+| **实时** | `LiveStreamSource` 攒帧 → 真实推理 → **SSE 推送** | 演示"实时系统在跑" |
+
+实时模式的关键实现：`LiveStreamSource`（`aic/data/source.py` 的预留点）已实现 ——
+96 步环形缓冲，不足 96 步产不出窗口（攒帧），攒满后每来新观测整体前移一步；
+归一化与阈值口径复用 `NpyWindowSource`，实测与离线产窗**逐元素完全一致**。
+
+```bash
+# 实时相关参数
+python -m aic.web --live-rate 0.4 --live-icao ZBAD   # 0.4 s/帧，默认机场
+python -m aic.web --no-live                          # 关掉实时，只留回放
+python -m aic.web --no-loop                          # 播到末帧停止（默认循环）
+```
+
+> ⚠️ **实时演示的诚实口径**：`subset/` 是**抽样子集**，相邻窗口间隔中位约 7 小时，
+> 没有连续 15 分钟序列，实时模式下窗口会整体跳变（界面会标出真实间隔）。
+> **完整数据集是连续的**：相邻窗口正好滑动 1 步（实测重叠 95 步、最大差 0.000e+00），
+> 见下节。要做"真正连续滑动"的实时演示，请指向完整数据集。
+
+### 用完整数据集（连续滑窗，推荐用于实时演示）
+
+完整数据集每个机场 `test` 段有 4066 帧、间隔**全部为 15 分钟**（stride=1 真滑窗）。
+`blobs/` 是硬链接，**不需要复制**，直接把 `--data_dir` 指向 `processed/` 即可：
+
+```powershell
+# 建议先用完整 train 段重新拟合归一化参数（只读 train，避免泄漏）
+python scripts/fit_bounds.py --data_dir "<数据集>\snapshots\<rev>\processed" --out weights/bounds_full.json
+
+# 起服务（4 机场 test 共 16264 窗口；--limit 可按机场截断，便于演示）
+python -m aic.web --data_dir "<数据集>\snapshots\<rev>\processed" `
+    --split test --checkpoint weights/risk_best.pth --bounds weights/bounds_full.json `
+    --limit 1200 --port 8848
+
+# 实时模式：此时"观测间隔"恒为 15 min，窗口每次平滑滑动一格
+#   http://127.0.0.1:8848/?mode=live&icao=ZBAA
+```
+
+### 15 分钟流式演示（推荐参数）
+
+`--live-rate` 是**每条观测的间隔秒数**，不是"帧率"：
+
+| `--live-rate` | 含义 | 用途 |
+|---|---|---|
+| `900` | **1:1 真实节奏**（15 分钟一条观测） | 真实时间演示，看"提前量" |
+| `900` 以下 | 调度压缩 N×，界面明示压缩比 | 录屏，几十秒演完一次过程 |
+
+```powershell
+# 录屏用：压缩 30 倍（30 秒一条观测），从危险事件前 12 条观测开始
+python -m aic.web --data_dir $FULL --split test --checkpoint weights/risk_best.pth `
+    --bounds weights/bounds_full.json --limit 1200 `
+    --live-rate 30 --live-icao ZBAD --live-from 400 --port 8848
+
+# 真实节奏（1:1）：不会扑空，但每 15 分钟才推一条
+python -m aic.web --data_dir $FULL ... --live-rate 900 --live-icao ZBAD --live-from 400
+```
+
+`--live-from N` 从机场内第 N 帧开始，配合下面的危险事件坐标使用。
+建议每次只载入一个机场（`--live-icao` + `--limit`），减少首次预热时间。
+
+**危险事件坐标**（完整数据集 test 段，`i` = 机场内序号）：
+
+| 机场 | 危险事件起始帧 | 时刻 | 主要触发 |
+|---|---|---|---|
+| ZBAA | `i=454, 508, 551, 892, 935, 988, 1030` | 10-23 ~ 10-29 | 侧风 19~29 m/s、风速 30 m/s、能见度 1.56 mi |
+| ZBAD | `i=412, 455, 508, 551, 603, 838` | 10-22 ~ 10-27 | 侧风 24~29 m/s、风速 30 m/s |
+| ZSPD | `i=25, 263, 313, 359, 409, 1082` | 10-18 ~ 10-29 | 侧风 33~34 m/s、风速 35 m/s |
+
+演示起点取"危险帧 - 12"即可看到风险抬升的完整过程（12 条观测 × 15 min = 3 小时）。
+例如 ZBAD：`--live-from 400` → 12 条观测后到达 `i=412` 的危险峰。
+
+完整数据集 ZBAA test 的危险帧位置（规则口径，共 37 个）：`i=454, 508, 551, 892, 935, 988, 1030 …`
+（`i` 是机场内序号，可直接用于深链 `?icao=ZBAA&i=892`）
+
+> ⚠️ **看板必须用 `python` 启动。** 本机 `py` 指向 3.14 且**没有 torch**，
+> 实测可用的是 `python`（3.11.9 + numpy 2.4.1 + torch 2.14.0+cpu）。
+> 看板只用标准库 `http.server`，**不引入任何新依赖**，断网可跑。
 
 数据放在 `subset/finetune/`（每机场 500/100/100 条）。若目录不存在，从数据集发布页
 取 `processed/` 或 `subset/` 放到这里；`--data_dir` 也可以直接指向外部绝对路径。
@@ -106,8 +229,9 @@ class WindowSource(ABC):
 ```
 
 `NpyWindowSource` 已实现（读取数据集发布的 `.npy`，自动 padding + node_mask +
-归一化 + 标签）。`LiveStreamSource` 是**实时流接入的预留点**，实现时复用
-`_pad` / `_compute_risk` 即可，上层无需改动。
+归一化 + 标签）。`LiveStreamSource` **已实现**（96 步环形缓冲 + 滑动窗口 + 攒帧，
+归一化与阈值口径复用 `NpyWindowSource`），看板的实时模式直接架在它上面 ——
+接入外部实时报文时只需替换 `push()` 的调用方，上层无需改动。
 
 ### 2. 模型调用接口 — `aic.inference.Predictor`
 
@@ -203,11 +327,12 @@ py -c "import torch,numpy; print(torch.cuda.is_available(), numpy.__version__)"
 | 项 | 位置 | 状态 |
 |---|---|---|
 | ONNX 导出与 INT8 量化 | `scripts/export_onnx.py`（待建）、`OnnxPredictor` | 未实现 |
-| 实时流接入 | `LiveStreamSource` | 未实现 |
+| 实时流接入 | `LiveStreamSource` | **已实现**（环形缓冲 + 滑动窗口 + 攒帧），看板实时模式已接通 |
+| 实时报文源 | `LiveStreamSource.push()` 的调用方 | 未实现（当前由历史观测按到达节奏驱动） |
 | 跑道级预测 | `Predictor` 子类 | 未实现（需另训模型） |
 | 预训练链路（掩码重建 / 对比学习 / SoftDTW） | — | **不在本系统范围** |
-| Web 看板 | `aic/system/risk.py` 已定义等级/配色/文案 | 未实现（终端渲染已可用） |
-| 跑道方位角核实 | `aic/data/runway_heading.py` | 表中磁差为 0，跑道下标与编号的对应关系为**假定值**，上生产前须按 AIP 核实 |
+| Web 看板 | `aic/web/` | **已实现**（深色控制台风、四面板、双口径、回放 + 实时双模式）；设计基线见 `docs/UI设计.md` |
+| 跑道方位角核实 | `aic/data/runway_heading.py` | 表中磁差为 0，跑道下标与编号的对应关系为**假定值**，上生产前须按 AIP 核实（看板已在界面内标注） |
 
 ---
 
