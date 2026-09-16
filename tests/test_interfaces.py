@@ -25,12 +25,17 @@ from aic.data import (
     Window,
     WindowBatch,
     cohen_kappa,
+    decompose_runways,
     decompose_wind,
+    headings_for_icao,
     label_from_metar,
+    pad_runways,
     runway_headings,
+    runway_wind_series,
     wind_vector_to_dir,
 )
 from aic.data.runway_heading import designator_to_magnetic
+from aic.data.source import compute_window_risk
 
 
 # --------------------------------------------------------------------- 跑道几何
@@ -179,6 +184,111 @@ def test_exoscaler_inverse_log1p():
 def test_exoscaler_missing_spec_passthrough():
     sc = ExoScaler(spec={})
     assert sc.inverse("unknown", 3.5) == 3.5
+
+
+# --------------------------------------------------------------------- 统一风分解
+#
+# 这几项锁住「数据源算标签 / 归因面板 / 看板跑道表」共用的那一份实现。
+# 早先同一套三角函数在四处各写了一遍，任何一处约定改动都会静默算错其余三处。
+
+
+def _wind_array(n: int, t: int = 4, c: int = 11, wx: float = 15.0, wy: float = 0.0):
+    """构造 (N_max, T, C) 的原始跑道数组，只设最后一步的风矢量。"""
+    arr = np.zeros((4, t, c), dtype=np.float32)
+    arr[:n, -1, 1] = wx
+    arr[:n, -1, 2] = wy
+    return arr
+
+
+def test_pad_runways_shapes_and_mask():
+    arr = np.ones((3, 5, 11), dtype=np.float32)
+    out, mask = pad_runways(arr, 4)
+    assert out.shape == (4, 5, 11)
+    assert mask.tolist() == [True, True, True, False]
+    assert out[3].sum() == 0.0            # 填充槽必须为零
+    assert np.allclose(out[:3], 1.0)      # 真实跑道原样保留
+
+
+def test_pad_runways_rejects_overflow():
+    with pytest.raises(ValueError):
+        pad_runways(np.zeros((5, 5, 11), dtype=np.float32), 4)
+
+
+def test_decompose_runways_agrees_with_scalar_helper():
+    """批量实现与单跑道标量实现必须给出同一结果（防两套口径漂移）。"""
+    arr = _wind_array(3, wx=15.0, wy=0.0)
+    headings = runway_headings("ZBAA", 3, warn_unverified=False)
+    rows = decompose_runways(arr, 3, headings)
+
+    assert len(rows) == 3
+    for rw, h in zip(rows, headings):
+        ref = decompose_wind(rw.wind_speed, rw.wind_dir, h.heading_true_deg)
+        assert rw.usable
+        assert abs(rw.headwind - ref["headwind"]) < 1e-9
+        assert abs(rw.crosswind - ref["crosswind"]) < 1e-9
+        assert abs(rw.tailwind - ref["tailwind"]) < 1e-9
+        assert rw.designator == h.designator
+
+
+def test_decompose_runways_without_headings_is_not_usable():
+    rows = decompose_runways(_wind_array(2), 2, None)
+    assert all(not r.usable for r in rows)
+    assert all(r.crosswind is None for r in rows)
+    assert all(r.wind_speed > 0 for r in rows)          # 风速仍应给出
+    assert all(r.designator == f"#{k}" for k, r in enumerate(rows))
+
+
+def test_runway_wind_series_takes_worst_runway_per_step():
+    arr = np.zeros((4, 5, 11), dtype=np.float32)
+    # 第 0 条跑道每步风速递增，其余跑道恒定
+    arr[0, :, 1] = np.arange(5, dtype=np.float32)
+    headings = runway_headings("ZBAA", 3, warn_unverified=False)
+    speeds, crosses = runway_wind_series(arr, 3, headings)
+    assert speeds == sorted(speeds)                      # 取最严 -> 单调不减
+    assert len(crosses) == len(speeds)
+
+
+def test_runway_wind_series_no_headings_omits_crosswind():
+    speeds, crosses = runway_wind_series(_wind_array(2), 2, None)
+    assert len(speeds) == 4
+    assert crosses == []                                 # 无方位角 -> 不画侧风线
+
+
+def test_headings_for_icao_caches_and_degrades():
+    hs = headings_for_icao("ZBAA", 3)
+    assert hs is not None and len(hs) == 3
+    assert headings_for_icao("ZBAA", 3) is hs            # 命中缓存，同一对象
+    assert headings_for_icao("XXXX", 2) is None          # 未收录机场
+    assert headings_for_icao("ZBAA", 4) is None          # 跑道数不匹配
+    assert headings_for_icao("ZBAA", 0) is None
+
+
+def test_compute_window_risk_matches_label_from_metar():
+    """数据源与实时源共用的窗口级风险函数，必须与阈值表口径一致。"""
+    headings = runway_headings("ZBAA", 3, warn_unverified=False)
+    exo_cat = {"weather_code_id": 2, "has_gust": 0, "is_cavok": 0}
+
+    # 平静：低风速、能见度好 -> 正常
+    level, _ = compute_window_risk(
+        _wind_array(3, wx=2.0), 3, headings, exo_cat,
+        {"visibility": 6.0, "cloud_height": 8000.0},
+    )
+    assert level == RISK_NORMAL
+
+    # 强侧风：正北风 20 m/s 吹 18L/36R（方位 180°）-> 纯顺风，不算侧风
+    level_head, _ = compute_window_risk(
+        _wind_array(3, wx=0.0, wy=20.0), 3, headings, exo_cat,
+        {"visibility": 6.0, "cloud_height": 8000.0},
+    )
+    assert level_head == RISK_DANGER                   # 风速 20 触顶
+
+    # 低能见度 -> 危险
+    level_vis, reasons = compute_window_risk(
+        _wind_array(3, wx=1.0), 3, headings, exo_cat,
+        {"visibility": 0.2, "cloud_height": 8000.0},
+    )
+    assert level_vis == RISK_DANGER
+    assert any("能见度" in r for r in reasons)
 
 
 # --------------------------------------------------------------------- 数据契约
@@ -358,10 +468,82 @@ def test_attribution_ranks_by_severity():
 
 
 def test_attribution_missing_heading_degrades_gracefully():
-    """未知机场不应崩，只是不做跑道分解（侧风为 NaN）。"""
+    """未知机场不应崩，只是不做跑道分解（侧风为 None）。"""
     from aic.inference.attribution import PhysicsAttributor
 
     w = _make_window(icao="XXXX", n=2)
     states, items = PhysicsAttributor().compute(w, icao="XXXX")
     assert len(states) == 2
-    assert all(math.isnan(s.crosswind) for s in states)
+    assert all(not s.usable for s in states)
+    assert all(s.crosswind is None for s in states)
+    # 无分解时仍应给出风速归因，只是不带侧风项
+    assert any(i.name == "风速" for i in items)
+    assert not any(i.name == "侧风" for i in items)
+
+
+# --------------------------------------------------------------------- 实时流
+
+
+DATA_DIR = "subset/finetune"
+BOUNDS_PATH = "weights/bounds.json"
+
+
+def _test_source():
+    """构造 test 段数据源。
+
+    显式传入训练集落盘的 bounds，避免"在 test 上重新拟合"触发泄漏警告 ——
+    本测试关心的是机场/跑道数契约，不希望被无关警告淹没。
+    """
+    from aic.data import NpyWindowSource
+
+    bounds = ChannelMinMax.load(BOUNDS_PATH) if os.path.isfile(BOUNDS_PATH) else None
+    return NpyWindowSource(DATA_DIR, split="test", normalize=True, bounds=bounds)
+
+
+@pytest.mark.skipif(not os.path.isdir(DATA_DIR), reason="需要 subset/finetune 数据")
+def test_live_source_pins_its_airport_and_runway_count():
+    """`LiveStreamSource` 的 icao / num_runways 在构造后固定 —— 换机场必须新建。
+
+    这是实时看板"切机场"正确性的契约：早先 `LiveFeed` 只在 `_live is None` 时构造，
+    换机场后复用旧实例，于是 ZBAD（4 条跑道）的观测被按 ZBAA（3 条）切片、
+    并用 ZBAA 的跑道方位算侧风，快照上却标着 ZBAD —— 数据静默错位。
+    """
+    from aic.data import LiveStreamSource, observations_from_window
+
+    src = _test_source()
+    for icao in ("ZBAA", "ZBAD", "ZSSS"):
+        first = next((w for w in src if w.icao == icao), None)
+        if first is None:
+            continue
+        live = LiveStreamSource(src, num_runways=first.num_runways, icao=icao)
+        assert live.icao == icao
+        assert live.num_runways == first.num_runways
+
+        obs = observations_from_window(first)
+        win = live.push_many(obs)
+        assert win is not None, "攒满 96 步后应产出窗口"
+        assert win.icao == icao
+        assert win.num_runways == first.num_runways
+        assert win.runway.shape[0] == src.N_max
+        assert win.node_mask.sum() == first.num_runways
+
+
+@pytest.mark.skipif(not os.path.isdir(DATA_DIR), reason="需要 subset/finetune 数据")
+def test_live_source_rejects_observation_with_wrong_runway_slots():
+    """观测张量的槽位数必须等于参照源的 N_max，否则应显式报错而非静默截断。"""
+    from aic.data import LiveStreamSource
+
+    src = _test_source()
+    live = LiveStreamSource(src, num_runways=3, icao="ZBAA")
+
+    class _BadObs:
+        runway = np.zeros((2, 11), dtype=np.float32)     # N_max 应为 4
+        timestamp = np.datetime64("2025-01-01T00:00")
+        num_runways = 3
+        exo_categorical: dict = {}
+        exo_continuous: dict = {}
+        exo_continuous_physical: dict = {}
+        weather_label = -1
+
+    with pytest.raises(ValueError):
+        live.push(_BadObs())

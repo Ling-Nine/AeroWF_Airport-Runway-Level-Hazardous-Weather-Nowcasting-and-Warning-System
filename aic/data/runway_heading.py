@@ -31,9 +31,15 @@
 
 from __future__ import annotations
 
+import math
 import warnings
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Sequence
+from functools import lru_cache
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+
+from ..config import WIND_X_COL, WIND_Y_COL
 
 #: 各机场跑道编号（按张量下标顺序的**假定**顺序）
 RUNWAYS: Dict[str, List[str]] = {
@@ -165,8 +171,6 @@ def decompose_wind(
     Returns:
         {"headwind": ..., "crosswind": ..., "tailwind": ..., "abs_crosswind": ..., "delta_deg": ...}
     """
-    import math
-
     delta = math.radians((wind_dir_deg - heading_true_deg) % 360.0)
     headwind = wind_speed * math.cos(delta)
     crosswind = wind_speed * math.sin(delta)
@@ -184,7 +188,146 @@ def wind_vector_to_dir(wind_x: float, wind_y: float) -> float:
 
     数据定义 wind_x = speed·cos(dir)、wind_y = speed·sin(dir)，故 dir = atan2(y, x)。
     """
-    import math
-
     deg = math.degrees(math.atan2(wind_y, wind_x))
     return deg % 360.0
+
+
+# --------------------------------------------------------------------- 统一入口
+#
+# 下方是本模块对外的「风 → 跑道坐标系」唯一实现。
+# 数据源算标签、归因面板、看板画跑道表与时间轴，全部走这里 ——
+# 早先这四处各写了一份内联的三角函数，只要特征列下标或角度约定改动任一处，
+# 另外三处就会静默算错。
+
+
+@dataclass(frozen=True)
+class RunwayWind:
+    """单条跑道在某一时刻的风分解结果。
+
+    `heading_true_deg` 为 None 表示该机场缺方位角（跑道表未覆盖或跑道数不匹配），
+    此时只给出总风速与风向，不做跑道分解 —— 而不是瞎猜一个朝向。
+    """
+
+    index: int
+    designator: str
+    heading_true_deg: Optional[float]
+    wind_speed: float
+    wind_dir: float
+    headwind: Optional[float] = None
+    crosswind: Optional[float] = None
+    tailwind: Optional[float] = None
+    #: 该跑道方位角是否已按 AIP 核实（见本模块顶部两处假设）
+    verified: bool = False
+
+    @property
+    def usable(self) -> bool:
+        """是否成功做了跑道坐标系分解。"""
+        return self.heading_true_deg is not None
+
+    @property
+    def abs_crosswind(self) -> Optional[float]:
+        return None if self.crosswind is None else abs(self.crosswind)
+
+    def crosswind_ratio(self, threshold_ms: float) -> Optional[float]:
+        """侧风相对阈值的倍数（>=1 表示越限）。无分解结果时为 None。"""
+        c = self.abs_crosswind
+        return None if c is None else c / max(threshold_ms, 1e-6)
+
+    def speed_ratio(self, threshold_ms: float) -> float:
+        return self.wind_speed / max(threshold_ms, 1e-6)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "index": self.index,
+            "designator": self.designator,
+            "heading_true_deg": self.heading_true_deg,
+            "wind_speed": self.wind_speed,
+            "wind_dir": self.wind_dir,
+            "headwind": self.headwind,
+            "crosswind": self.crosswind,
+            "tailwind": self.tailwind,
+            "usable": self.usable,
+        }
+
+
+def decompose_runways(
+    runway_raw: np.ndarray,
+    num_runways: int,
+    headings: Optional[Sequence[RunwayHeading]],
+    step: int = -1,
+) -> List[RunwayWind]:
+    """把某一时刻各跑道的风矢量分解到各自的跑道坐标系。
+
+    Args:
+        runway_raw: (N_max, T, C) 原始物理量
+        num_runways: 真实跑道数
+        headings: `runway_headings()` 的结果；None 表示无方位角
+        step: 取哪个时间步，默认 -1（最后一步 = "当前"风况）
+
+    Returns:
+        长度 = num_runways 的列表；无方位角的跑道 `usable=False`
+    """
+    rows: List[RunwayWind] = []
+    for k in range(num_runways):
+        wx = float(runway_raw[k, step, WIND_X_COL])
+        wy = float(runway_raw[k, step, WIND_Y_COL])
+        speed = math.hypot(wx, wy)
+        direction = wind_vector_to_dir(wx, wy)
+
+        if headings is None or k >= len(headings):
+            rows.append(RunwayWind(index=k, designator=f"#{k}",
+                                   heading_true_deg=None,
+                                   wind_speed=speed, wind_dir=direction))
+            continue
+
+        d = decompose_wind(speed, direction, headings[k].heading_true_deg)
+        rows.append(RunwayWind(
+            index=k,
+            designator=headings[k].designator,
+            heading_true_deg=headings[k].heading_true_deg,
+            wind_speed=speed,
+            wind_dir=direction,
+            headwind=d["headwind"],
+            crosswind=d["crosswind"],
+            tailwind=d["tailwind"],
+            verified=bool(headings[k].verified),
+        ))
+    return rows
+
+
+def runway_wind_series(
+    runway_raw: np.ndarray,
+    num_runways: int,
+    headings: Optional[Sequence[RunwayHeading]],
+) -> Tuple[List[float], List[float]]:
+    """逐时间步给出「各跑道中最大的风速」与「最大的侧风」。
+
+    用于画窗口内 24 小时的曲线。返回 (wind_speed, crosswind)；
+    无方位角时 crosswind 返回空列表（调用方据此决定是否画这条线）。
+    """
+    steps = runway_raw.shape[1]
+    speeds: List[float] = []
+    crosses: List[float] = []
+    for t in range(steps):
+        rows = decompose_runways(runway_raw, num_runways, headings, step=t)
+        speeds.append(max((r.wind_speed for r in rows), default=0.0))
+        cw = [r.abs_crosswind for r in rows if r.abs_crosswind is not None]
+        if cw:
+            crosses.append(max(cw))
+    return speeds, crosses
+
+
+@lru_cache(maxsize=128)
+def headings_for_icao(icao: str, num_runways: int) -> Optional[Tuple[RunwayHeading, ...]]:
+    """带缓存的方位角查询。表缺失或跑道数不匹配时返回 None（并缓存）。
+
+    缓存的是失败结果本身，避免每次调用都抛一次异常再捕获 —— 早期实现在
+    `(icao, num)` 上维护手工字典，且会因传入非法的跑道数把 None 写进缓存，
+    导致之后正确的调用也拿到 None。这里用 `lru_cache` + 纯函数，语义清晰。
+    """
+    if not num_runways or num_runways <= 0:
+        return None
+    try:
+        return tuple(runway_headings(icao, num_runways, warn_unverified=False))
+    except (KeyError, ValueError):
+        return None

@@ -23,18 +23,13 @@ T+1（15 分钟后），所以这里用**最后一个时间步**代表"当前风
 from __future__ import annotations
 
 import math
-from typing import List, Optional
-
-import numpy as np
+from typing import List, Optional, Tuple
 
 from ..config import RISK_DANGER, RISK_RESTRICTED
 from ..data.risk_labels import SEVERE_WX_CODES, NOTABLE_WX_CODES, RiskThresholds
-from ..data.runway_heading import decompose_wind, runway_headings, wind_vector_to_dir
+from ..data.runway_heading import RunwayWind, decompose_runways, headings_for_icao
 from ..data.schema import Window
-from .predictor import Attribution, Prediction, RunwayState
-
-#: 跑道特征里风矢量所在列（见数据集 README）
-WIND_X_COL, WIND_Y_COL = 1, 2
+from .predictor import Attribution, Prediction
 
 
 class PhysicsAttributor:
@@ -43,27 +38,13 @@ class PhysicsAttributor:
     def __init__(self, thresholds: Optional[RiskThresholds] = None, top_k: int = 3):
         self.thresholds = thresholds or RiskThresholds()
         self.top_k = int(top_k)
-        self._heading_cache: dict = {}
-
-    # ---------------------------------------------------------------- 朝向
-
-    def _headings(self, icao: str, num_runways: int):
-        key = (icao, num_runways)
-        if key not in self._heading_cache:
-            try:
-                self._heading_cache[key] = runway_headings(
-                    icao, num_runways, warn_unverified=False
-                )
-            except (KeyError, ValueError):
-                self._heading_cache[key] = None
-        return self._heading_cache[key]
 
     # ---------------------------------------------------------------- 主入口
 
     def attach(self, pred: Prediction, window: Window) -> None:
         """就地补全 `pred` 的跑道状态与归因项。"""
-        runway_states, items = self.compute(window, pred.icao)
-        pred.runway_states = runway_states
+        winds, items = self.compute(window, pred.icao)
+        pred.runway_states = winds
 
         # 只保留对风险有正贡献的项（严重度 >= 1 表示已越限），否则退化为"最接近阈值"的几项
         over = [a for a in items if a.severity >= 1.0]
@@ -71,60 +52,43 @@ class PhysicsAttributor:
 
     # ---------------------------------------------------------------- 计算
 
-    def compute(self, window: Window, icao: Optional[str] = None):
-        """返回 (跑道状态列表, 归因项列表)。归因项**按严重度降序**。"""
+    def compute(self, window: Window, icao: Optional[str] = None
+                ) -> Tuple[List[RunwayWind], List[Attribution]]:
+        """返回 (跑道风分解, 归因项列表)。归因项**按严重度降序**。
+
+        风分解走 `aic.data.runway_heading.decompose_runways` —— 与数据源的规则标签、
+        看板的跑道表共用同一份实现，避免"三处各算一遍三角函数"。
+        """
         icao = icao or window.icao
         th = self.thresholds
-        num = window.num_runways
-        raw = window.runway_raw
         phys = window.exo_continuous_physical
 
-        runway_states: List[RunwayState] = []
+        winds = decompose_runways(
+            window.runway_raw, window.num_runways, headings_for_icao(icao, window.num_runways)
+        )
         items: List[Attribution] = []
 
-        # ---- 跑道级：风分解 ----
-        headings = self._headings(icao, num)
-        last = raw[:num, -1, :]                       # (num, C) 最后一个时间步
-        wx, wy = last[:, WIND_X_COL], last[:, WIND_Y_COL]
-
-        for k in range(num):
-            speed = float(math.hypot(float(wx[k]), float(wy[k])))
-            direction = wind_vector_to_dir(float(wx[k]), float(wy[k]))
-            designator = headings[k].designator if headings else f"#{k}"
-            heading_true = headings[k].heading_true_deg if headings else None
-
-            if heading_true is None:
-                runway_states.append(RunwayState(
-                    index=k, designator=designator, wind_speed=speed,
-                    wind_dir=direction, headwind=float("nan"),
-                    crosswind=float("nan"), tailwind=float("nan"),
+        for rw in winds:
+            if rw.usable:
+                # 侧风是运行限制量，按阈值算严重度
+                items.append(Attribution(
+                    name="侧风",
+                    value=rw.abs_crosswind,
+                    unit=" m/s",
+                    severity=rw.crosswind_ratio(th.crosswind_restricted_ms),
+                    detail=(f"跑道 {rw.designator} 方位 {rw.heading_true_deg:.0f}°，"
+                            f"风 {rw.wind_dir:.0f}°/{rw.wind_speed:.1f} m/s，"
+                            f"{'顺风' if rw.headwind < 0 else '顶风'} {abs(rw.headwind):.1f} m/s"),
+                    runway_index=rw.index,
                 ))
-                continue
-
-            d = decompose_wind(speed, direction, heading_true)
-            runway_states.append(RunwayState(
-                index=k, designator=designator, wind_speed=speed, wind_dir=direction,
-                headwind=d["headwind"], crosswind=d["crosswind"], tailwind=d["tailwind"],
-            ))
-
-            # 侧风是运行限制量，按阈值算严重度
-            items.append(Attribution(
-                name="侧风",
-                value=d["abs_crosswind"],
-                unit=" m/s",
-                severity=d["abs_crosswind"] / max(th.crosswind_restricted_ms, 1e-6),
-                detail=(f"跑道 {designator} 方位 {heading_true:.0f}°，"
-                        f"风 {direction:.0f}°/{speed:.1f} m/s，"
-                        f"{'顺风' if d['headwind'] < 0 else '顶风'} {abs(d['headwind']):.1f} m/s"),
-                runway_index=k,
-            ))
             items.append(Attribution(
                 name="风速",
-                value=speed,
+                value=rw.wind_speed,
                 unit=" m/s",
-                severity=speed / max(th.wind_restricted_ms, 1e-6),
-                detail=f"跑道 {designator} 总风速",
-                runway_index=k,
+                severity=rw.speed_ratio(th.wind_restricted_ms),
+                detail=(f"跑道 {rw.designator} 总风速"
+                        if rw.usable else f"跑道 {rw.designator} 总风速（无方位角，未做跑道分解）"),
+                runway_index=rw.index,
             ))
 
         # ---- 机场级：能见度 / 云高 / 阵风 / 天气现象 ----
@@ -164,4 +128,4 @@ class PhysicsAttributor:
                 detail=f"天气码 {code}（雨/雾/霾等）",
             ))
 
-        return runway_states, sorted(items, key=lambda a: a.severity, reverse=True)
+        return winds, sorted(items, key=lambda a: a.severity, reverse=True)

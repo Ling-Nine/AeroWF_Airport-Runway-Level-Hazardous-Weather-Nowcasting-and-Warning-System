@@ -330,7 +330,7 @@ def serve(
             print(f"  ⚠ {m['bounds_warning']}")
         if feed is not None:
             print(f"  实时推送    已启用 · {feed.rate_label}")
-            print(f"              默认机场 {feed.icao}，起始帧 {feed._initial_pos}，"
+            print(f"              默认机场 {feed.icao}，起始帧 {feed.initial_pos}，"
                   f"{'循环' if feed.loop else '播完停止'}")
         else:
             print("  实时推送    已关闭（--no-live）")

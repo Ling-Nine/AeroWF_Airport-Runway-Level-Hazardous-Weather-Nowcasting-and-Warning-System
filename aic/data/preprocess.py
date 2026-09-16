@@ -153,21 +153,6 @@ class ExoScaler:
             v = float(np.expm1(v))
         return v
 
-    def inverse_array(self, values: np.ndarray) -> np.ndarray:
-        """按列反变换，列顺序与本对象的 `names` 一致。"""
-        arr = np.asarray(values, dtype=np.float64)
-        arr = np.atleast_2d(arr)
-        out = arr.copy()
-        for j, name in enumerate(self.names[: arr.shape[1]]):
-            s = self.spec.get(name)
-            if not s:
-                continue
-            col = arr[:, j] * float(s.get("std", 1.0)) + float(s.get("mean", 0.0))
-            if s.get("transform") == "log1p":
-                col = np.expm1(col)
-            out[:, j] = col
-        return out
-
     def to_dict(self) -> dict:
         return {"spec": self.spec, "names": list(self.names)}
 

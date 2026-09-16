@@ -15,17 +15,14 @@
 
 ## 已实现的来源
 
-`NpyWindowSource` 读取数据集发布的 `.npy`（每个文件是一个 dict，
-train/val/test 三段可能都在同一个 `*_train.npy` 里）。
-
-## 预留的来源
-
-`LiveStreamSource` 是实时流接入的扩展点，目前未实现。
+- `NpyWindowSource` —— 读数据集发布的 `.npy`（每个文件是一个 dict，
+  train/val/test 三段可能都在同一个 `*_train.npy` 里）。
+- `LiveStreamSource` —— 实时观测流。逐个接收 `Observation`，攒满 96 步才产出
+  `Window`；归一化与阈值口径复用 `NpyWindowSource`，保证线上线下一致。
 """
 
 from __future__ import annotations
 
-import math
 import os
 from abc import ABC, abstractmethod
 from collections import deque
@@ -37,11 +34,61 @@ import numpy as np
 from ..config import EXO_CONTINUOUS, RUNWAY_FEATURES, AeroWFConfig
 from .preprocess import ChannelMinMax, ExoScaler
 from .risk_labels import RiskThresholds, label_distribution, label_from_metar
-from .runway_heading import runway_headings, wind_vector_to_dir
+from .runway_heading import RunwayHeading, decompose_runways, headings_for_icao
 from .schema import Window
 
-#: 跑道特征里风矢量的列下标（见数据集 README）
-WIND_X_COL, WIND_Y_COL = 1, 2
+
+def pad_runways(runway: np.ndarray, n_max: int):
+    """(N, T, C) → ((n_max, T, C), (n_max,) bool)。
+
+    变基数跑道的统一对齐：真实跑道放在前 N 个槽位，其余以 0 填充并标为无效。
+    零点本身不携带信息，但**有效性掩码必须一路传到聚合器**，
+    否则填充槽会参与求平均，污染机场级表征。
+    """
+    n, t, c = runway.shape
+    if n > n_max:
+        raise ValueError(f"跑道数 {n} 超过 N_max={n_max}")
+    out = np.zeros((n_max, t, c), dtype=np.float32)
+    out[:n] = runway
+    mask = np.zeros((n_max,), dtype=bool)
+    mask[:n] = True
+    return out, mask
+
+
+def compute_window_risk(
+    runway_raw: np.ndarray,
+    num_runways: int,
+    headings: Optional[Sequence[RunwayHeading]],
+    exo_categorical: Dict[str, int],
+    exo_continuous_physical: Dict[str, float],
+    thresholds: Optional[RiskThresholds] = None,
+):
+    """按业务阈值判定一个窗口的风险等级（规则口径）。
+
+    这是**离线与实时共用的唯一实现** —— `LiveStreamSource` 直接调它，
+    否则线上线下两套阈值口径，模型表现会莫名其妙地漂。
+
+    取各跑道中最严重的一个：机场只要有任意一条跑道越限，就算越限。
+    风况取窗口的最后一个时间步（最接近"现在"）。
+
+    Returns:
+        (level, reasons)
+    """
+    rows = decompose_runways(runway_raw, num_runways, headings, step=-1)
+    wind_speed = max((r.wind_speed for r in rows), default=None)
+    crosswinds = [r.abs_crosswind for r in rows if r.abs_crosswind is not None]
+
+    decision = label_from_metar(
+        visibility_mi=float(exo_continuous_physical.get("visibility", np.nan)),
+        cloud_height_ft=float(exo_continuous_physical.get("cloud_height", np.nan)),
+        weather_code_id=int(exo_categorical.get("weather_code_id", 2)),
+        has_gust=bool(exo_categorical.get("has_gust", 0)),
+        is_cavok=bool(exo_categorical.get("is_cavok", 0)),
+        wind_speed_ms=wind_speed,
+        abs_crosswind_ms=max(crosswinds) if crosswinds else None,
+        thresholds=thresholds,
+    )
+    return decision.level, decision.reasons
 
 
 class WindowSource(ABC):
@@ -266,17 +313,6 @@ class NpyWindowSource(WindowSource):
 
     # ------------------------------------------------------------------ 构造
 
-    def _pad(self, runway: np.ndarray, num_runways: int):
-        """(N, T, C) -> (N_max, T, C) + node_mask。zero-padding。"""
-        N, T, C = runway.shape
-        if N > self.N_max:
-            raise ValueError(f"跑道数 {N} 超过 N_max={self.N_max}")
-        out = np.zeros((self.N_max, T, C), dtype=np.float32)
-        out[:N] = runway
-        mask = np.zeros((self.N_max,), dtype=bool)
-        mask[:N] = True
-        return out, mask, num_runways
-
     def _build_windows(self, r: Dict[str, Any]) -> None:
         p = r["payload"]
         icao = r["icao"]
@@ -292,12 +328,12 @@ class NpyWindowSource(WindowSource):
             n_take = min(n_samples, self._max_per_airport)
 
         try:
-            headings = runway_headings(icao, num, warn_unverified=False)
-        except (KeyError, ValueError):
+            headings = headings_for_icao(icao, num)
+        except Exception:  # pragma: no cover - headings_for_icao 已吞掉常见异常
             headings = None
 
         for i in range(n_take):
-            arr, mask, _ = self._pad(raw_runway[i], num)
+            arr, mask = pad_runways(raw_runway[i], self.N_max)
             normalized = self.normalizer.transform(arr) if self.normalizer else arr
             # 归一化会把 padding 的 0 映射成非 0（当某通道 x_min != 0 时），
             # 这里重新置零，保证虚拟跑道不携带任何信号。
@@ -323,8 +359,8 @@ class NpyWindowSource(WindowSource):
             ts = p["timestamps"][i] if len(p["timestamps"]) > i else np.datetime64("NaT")
             wlabel = int(p["weather_label"][i]) if len(p["weather_label"]) > i else -1
 
-            risk_level, reasons = self._compute_risk(
-                raw_runway[i], num, headings, exo_cat, exo_cont_phys
+            risk_level, reasons = compute_window_risk(
+                arr, num, headings, exo_cat, exo_cont_phys, self.thresholds
             )
 
             self._windows.append(Window(
@@ -342,37 +378,6 @@ class NpyWindowSource(WindowSource):
                 risk_level=risk_level,
                 risk_reasons=reasons,
             ))
-
-    def _compute_risk(self, runway_one, num, headings, exo_cat, exo_cont):
-        """窗口级风险：取各跑道中最严重的一个。"""
-        wind_speed = None
-        abs_crosswind = None
-        if runway_one.ndim == 3:
-            # 用最后一个时间步的风矢量代表"当前"风况
-            last = runway_one[:num, -1, :]
-            wx, wy = last[:, WIND_X_COL], last[:, WIND_Y_COL]
-            speeds = np.sqrt(wx ** 2 + wy ** 2)
-            wind_speed = float(np.max(speeds))
-            if headings is not None:
-                cross = []
-                for k in range(min(num, len(headings))):
-                    d = wind_vector_to_dir(float(wx[k]), float(wy[k]))
-                    delta = math.radians((d - headings[k].heading_true_deg) % 360.0)
-                    cross.append(abs(float(speeds[k]) * math.sin(delta)))
-                if cross:
-                    abs_crosswind = float(np.max(cross))
-
-        decision = label_from_metar(
-            visibility_mi=float(exo_cont.get("visibility", np.nan)),
-            cloud_height_ft=float(exo_cont.get("cloud_height", np.nan)),
-            weather_code_id=int(exo_cat.get("weather_code_id", 2)),
-            has_gust=bool(exo_cat.get("has_gust", 0)),
-            is_cavok=bool(exo_cat.get("is_cavok", 0)),
-            wind_speed_ms=wind_speed,
-            abs_crosswind_ms=abs_crosswind,
-            thresholds=self.thresholds,
-        )
-        return decision.level, decision.reasons
 
     # ------------------------------------------------------------------ 接口实现
 
@@ -517,6 +522,11 @@ class LiveStreamSource(WindowSource):
         return self._seq_len
 
     @property
+    def icao(self) -> str:
+        """本流所属机场。构造后固定不变 —— 换机场必须**新建**一个实时源。"""
+        return self._icao
+
+    @property
     def num_runways(self) -> int:
         return self._num_runways
 
@@ -599,17 +609,13 @@ class LiveStreamSource(WindowSource):
         last_cont = self._cont[-1]
         last_phys = self._cont_phys[-1]
 
-        try:
-            headings = runway_headings(self._ref_icao(), num, warn_unverified=False)
-        except (KeyError, ValueError):
-            headings = None
-
-        risk_level, reasons = self._ref._compute_risk(
-            runway_raw, num, headings, last_cat, last_phys
+        headings = headings_for_icao(self._icao, num)
+        risk_level, reasons = compute_window_risk(
+            runway_raw, num, headings, last_cat, last_phys, self._ref.thresholds
         )
 
         return Window(
-            icao=self._ref_icao(),
+            icao=self._icao,
             index=max(0, self._total - 1),
             timestamp=self._times[-1],
             num_runways=num,
@@ -624,10 +630,6 @@ class LiveStreamSource(WindowSource):
             risk_reasons=reasons,
         )
 
-    def _ref_icao(self) -> str:
-        """实时源所属机场（构造时显式指定，避免多机场时被参照源的第一条窗口带偏）。"""
-        return self._icao
-
     def __getitem__(self, idx: int) -> Window:
         if idx != 0:
             raise IndexError("实时源只暴露最新窗口（idx=0）")
@@ -639,7 +641,7 @@ class LiveStreamSource(WindowSource):
     def describe(self) -> Dict[str, Any]:
         return {
             "source": "LiveStreamSource",
-            "icao": self._ref_icao(),
+            "icao": self._icao,
             "seq_len": self._seq_len,
             "buffered": self.buffered,
             "ready": self.ready,

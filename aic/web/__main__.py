@@ -13,7 +13,6 @@
 from __future__ import annotations
 
 import argparse
-import os
 import sys
 import warnings
 
@@ -73,13 +72,8 @@ def main(argv=None) -> int:
         checkpoint=args.checkpoint,
         bounds_path=args.bounds,
         device=args.device,
+        limit_per_airport=args.limit,
     )
-    if args.limit:
-        # 只保留前 N 帧/机场的轻量视图（联调用）
-        for icao in state.airports():
-            state._windows[icao] = state._windows[icao][: args.limit]
-            state._frames[icao] = state._frames[icao][: args.limit]
-        state._preds.clear()
 
     if args.meta_only:
         import json
@@ -88,9 +82,8 @@ def main(argv=None) -> int:
 
     if args.warm:
         for icao in state.airports():
-            n = len(state.frames(icao))
-            print(f"预热 {icao} … {n} 帧")
-            state._ensure_preds(icao)
+            print(f"预热 {icao} … {len(state.frames(icao))} 帧")
+            state.ensure_preds(icao)
 
     feed = None
     if not args.no_live:

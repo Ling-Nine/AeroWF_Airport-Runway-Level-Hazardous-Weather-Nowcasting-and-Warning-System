@@ -31,8 +31,9 @@ from typing import Any, Dict, List, Optional, Sequence
 
 import numpy as np
 
-from ..config import RISK_DANGER, RISK_LEVELS, RISK_NORMAL, RISK_RESTRICTED, SystemConfig
+from ..config import RISK_LEVELS
 from ..data.risk_labels import RiskThresholds
+from ..data.runway_heading import RunwayWind
 from ..data.schema import Window, WindowBatch
 
 
@@ -53,19 +54,6 @@ class Attribution:
 
 
 @dataclass
-class RunwayState:
-    """单条跑道的物理状态（用于看板的跑道视图，非模型输出）。"""
-
-    index: int
-    designator: str
-    wind_speed: float
-    wind_dir: float
-    headwind: float
-    crosswind: float
-    tailwind: float
-
-
-@dataclass
 class Prediction:
     """一次预测的完整结果。"""
 
@@ -75,7 +63,8 @@ class Prediction:
     probs: np.ndarray                       # (num_classes,)
     num_runways: int = 0
     confidence: float = 0.0
-    runway_states: List[RunwayState] = field(default_factory=list)
+    #: 逐跑道的风分解结果（物理计算，不经过模型）。见 `aic.data.runway_heading.RunwayWind`。
+    runway_states: List[RunwayWind] = field(default_factory=list)
     attribution: List[Attribution] = field(default_factory=list)
     latency_ms: float = 0.0
     label_reasons: List[str] = field(default_factory=list)   # 阈值参考标签的原因（若数据带标签）
