@@ -115,7 +115,32 @@ def main():
                     choices=["f1_macro", "danger_csi", "accuracy"],
                     help="按哪个验证指标选最优权重。默认 f1_macro（全样本口径）；"
                          "danger_csi 虽更贴近业务，但在验证集危险样本极少时是噪声选择")
+    ap.add_argument("--save_every", type=int, default=1,
+                    help="每 N 轮覆盖写一次 last.pth（断点续训用）。全量数据一轮很久，"
+                         "设为 1 保证中断时最多丢一轮")
+    ap.add_argument("--resume", action="store_true",
+                    help="从 <out_dir>/last.pth 续训（恢复模型/优化器/调度器/最优分数/轮次）")
+    ap.add_argument("--log_file", default="",
+                    help="同时把终端输出追加写入该文件（便于长训练后台跑）")
     args = ap.parse_args()
+
+    # ---- 可选：把输出同时写进日志文件（长训练必备，终端滚没了还能回看）----
+    if args.log_file:
+        os.makedirs(os.path.dirname(os.path.abspath(args.log_file)) or ".", exist_ok=True)
+        logf = open(args.log_file, "a", encoding="utf-8")
+
+        class _Tee:
+            def write(self, s):
+                sys.__stdout__.write(s)
+                logf.write(s)
+                logf.flush()
+
+            def flush(self):
+                sys.__stdout__.flush()
+                logf.flush()
+
+        sys.stdout = _Tee()
+        print(f"\n{'='*78}\n[{time.strftime('%Y-%m-%d %H:%M:%S')}] 本次运行开始\n{'='*78}")
 
     if args.batch_size < 2:
         ap.error("--batch_size 至少为 2：编码器 downsample 里有 BatchNorm1d，批为 1 会报错")
@@ -189,11 +214,44 @@ def main():
 
     best_score, best_epoch, log = -1.0, -1, []
     ckpt_path = os.path.join(args.out_dir, "risk_best.pth")
+    last_path = os.path.join(args.out_dir, "last.pth")
+    start_epoch = 1
+
+    # ---- 断点续训 ----
+    if args.resume:
+        if not os.path.isfile(last_path):
+            print(f"\n⚠ --resume 指定了，但 {last_path} 不存在 —— 从头开始训练。")
+        else:
+            try:
+                ck = torch.load(last_path, map_location="cpu", weights_only=False)
+                model.load_state_dict(ck["state_dict"])
+                if ck.get("optim") is not None:
+                    optim.load_state_dict(ck["optim"])
+                if ck.get("sched") is not None:
+                    sched.load_state_dict(ck["sched"])
+                # best_epoch 统一用 1-based（与终端输出、train_log.json 一致）
+                best_epoch = int(ck.get("best_epoch", -1))
+                best_score = float(ck.get("best_score", -1.0))
+                if best_score != best_score:      # NaN
+                    best_score = -1.0
+                log = list(ck.get("log", []))
+                start_epoch = int(ck.get("epoch", 0)) + 1
+                print(f"\n✅ 从 {last_path} 续训：已完成 {start_epoch - 1} 轮，"
+                      f"最优 {args.select_by}={best_score:.4f}（第 {best_epoch} 轮）")
+                if start_epoch > args.epochs:
+                    print(f"   已完成轮次 {start_epoch - 1} ≥ --epochs {args.epochs}，没有需要跑的了。")
+                    print(f"   要接着练就加大 --epochs，例如 --epochs {start_epoch - 1 + 20}")
+                    return
+            except Exception as exc:  # pragma: no cover
+                print(f"\n⚠ 续训失败（{type(exc).__name__}: {exc}）—— 从头开始训练。")
 
     print("\n" + "=" * 78)
-    print("开始训练")
+    if start_epoch > 1:
+        print(f"继续训练：第 {start_epoch} → {args.epochs} 轮")
+    else:
+        print("开始训练")
     print("=" * 78)
-    for epoch in range(1, args.epochs + 1):
+    for epoch in range(start_epoch, args.epochs + 1):
         model.train()
         t0 = time.perf_counter()
         total, n_seen = 0.0, 0
@@ -229,11 +287,19 @@ def main():
             "seconds": round(time.perf_counter() - t0, 1),
         }
         log.append(entry)
+
+        # 剩余时间估计：按本轮到目前的平均轮耗时线性外推
+        done = [e["seconds"] for e in log]
+        avg_s = sum(done) / len(done)
+        remain = (args.epochs - epoch) * avg_s
+        eta = time.strftime("%H:%M:%S", time.localtime(time.time() + remain))
+
         print(f"epoch {epoch:3d}/{args.epochs}  loss {train_loss:.4f}  "
               f"val_acc {val_rep['accuracy']:.4f}  F1 {val_rep['f1_macro']:.4f}  "
               f"危险CSI {entry['val_danger_csi']}  "
               f"危险FAR {entry['val_danger_far']}  "
-              f"({entry['seconds']}s)")
+              f"({entry['seconds']}s/轮, 已用 {sum(done)/60:.1f}min, "
+              f"剩余约 {remain/60:.0f}min, 预计 {eta} 结束)")
 
         if score > best_score:
             best_score, best_epoch = score, epoch
@@ -246,6 +312,19 @@ def main():
             })
             print(f"           ↑ 保存最优权重（{args.select_by}={score:.4f}）")
 
+        # ---- 断点续训点：覆盖写 last.pth（中断后最多丢一轮）----
+        if args.save_every > 0 and (epoch % args.save_every == 0 or epoch == args.epochs):
+            torch.save({
+                "state_dict": model.state_dict(),
+                "optim": optim.state_dict(),
+                "sched": sched.state_dict(),
+                "epoch": epoch,
+                "best_score": best_score,
+                "best_epoch": best_epoch,
+                "log": log,
+                "args": vars(args),
+            }, last_path)
+
     # ---- 落盘附属产物 ----
     train_src.normalizer.save(os.path.join(args.out_dir, "bounds.json"))
     train_src.thresholds.save(os.path.join(args.out_dir, "thresholds.json"))
@@ -254,12 +333,31 @@ def main():
                    "select_by": args.select_by, "best_score": best_score,
                    "log": log}, f, ensure_ascii=False, indent=2)
 
+    # ---- 用**最优权重**（不是最后一轮）在验证集上出终版报告 ----
+    # 注意：这里报的是验证集，不是测试集。测试集指标请用 scripts/eval_test.py 单独跑，
+    # 否则"按验证集选权重 + 在测试集上报数"会变成用测试集调参，指标不可信。
+    if os.path.isfile(ckpt_path):
+        best_model = AeroWF.load(ckpt_path, map_location="cpu").to(device)
+    else:
+        best_model = model
+
+    total_used = sum(e["seconds"] for e in log)
     print("\n" + "=" * 78)
     print(f"训练结束。最优轮次 {best_epoch}（{args.select_by}={best_score:.4f}）")
+    print(f"本轮总耗时 {total_used/60:.1f} 分钟")
     print("=" * 78)
-    print(format_report(evaluate(model, val_loader, device, cfg.num_risk_classes)))
-    print(f"\n产物：\n  {ckpt_path}\n  {args.out_dir}/bounds.json\n  "
-          f"{args.out_dir}/thresholds.json\n  {args.out_dir}/train_log.json")
+    print("[验证集结果 · 用最优权重]")
+    print(format_report(evaluate(best_model, val_loader, device, cfg.num_risk_classes)))
+    print(f"\n产物：\n  {ckpt_path}          （最优权重，看板用这个）\n"
+          f"  {last_path}         （断点续训点，可删）\n"
+          f"  {args.out_dir}/bounds.json\n"
+          f"  {args.out_dir}/thresholds.json\n"
+          f"  {args.out_dir}/train_log.json   （逐轮指标）")
+    print("\n下一步：用这个权重起看板，或跑测试集评估拿最终指标：")
+    print(f"  python -m aic.web --data_dir <数据目录> --split test \\")
+    print(f"      --checkpoint {ckpt_path} --bounds {args.out_dir}/bounds.json")
+    if args.log_file:
+        print(f"\n完整日志已写入 {args.log_file}")
 
 
 if __name__ == "__main__":

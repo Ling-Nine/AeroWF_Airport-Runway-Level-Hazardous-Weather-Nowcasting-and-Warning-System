@@ -9,3 +9,15 @@
 """
 
 __version__ = "0.1.0"
+
+# ---- numpy 1.x 环境读取 numpy 2.x 数据的兼容层 ----
+# 必须在任何 np.load 之前生效：本机唯一能上 GPU 的两个解释器（sd.webui / ComfyUI）
+# 带的都是 numpy 1.26，读不了本项目的 .npy。见 aic/compat_numpy.py 的说明。
+try:
+    from . import compat_numpy as _compat_numpy
+
+    _compat_numpy.apply()
+    del _compat_numpy
+except Exception:  # pragma: no cover - 兼容层绝不能影响正常导入
+    pass
+

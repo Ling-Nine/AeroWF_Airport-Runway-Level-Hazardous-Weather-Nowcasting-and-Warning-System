@@ -1,4 +1,4 @@
-﻿#requires -version 5.1
+#requires -version 5.1
 <#
 .SYNOPSIS
     AIC · 跑道级危险天气临近预警看板 —— 一键启动器。
@@ -49,7 +49,9 @@ param(
     [int]$Port = 8848,
 
     [string]$DataDir = '',
+    #: 权重路径。用 train_full 训出来的新权重时传 weights\full\risk_best.pth
     [string]$Checkpoint = 'weights\risk_best.pth',
+    #: 归一化参数路径。留空则按 Profile 自动探测
     [string]$Bounds = '',
 
     [ValidateSet('auto', 'cpu', 'cuda')]
