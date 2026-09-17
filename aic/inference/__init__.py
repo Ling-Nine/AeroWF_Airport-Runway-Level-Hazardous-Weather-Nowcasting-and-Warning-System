@@ -6,7 +6,6 @@ from .predictor import (
     OnnxPredictor,
     Prediction,
     Predictor,
-    RunwayState,
     TorchPredictor,
 )
 
@@ -16,6 +15,5 @@ __all__ = [
     "OnnxPredictor",
     "Prediction",
     "Attribution",
-    "RunwayState",
     "PhysicsAttributor",
 ]

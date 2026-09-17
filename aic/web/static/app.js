@@ -53,14 +53,21 @@ function levelColor(level) {
 function levelIcon(level) {
   return (S.meta && S.meta.level_icon[String(level)]) || '?';
 }
-function totalW(el) {
-  const svg = el.querySelector('svg');
-  return (svg ? svg.viewBox.baseVal.width : 0) || el.clientWidth || 0;
+/** 图表绘制宽度。
+ *
+ * **必须量当前容器，不能复用上一张 svg 的 viewBox 宽度。** 早期实现优先取已有 svg 的
+ * viewBox，于是从第二次重绘起一直在沿用上一轮的量度；一旦容器变宽（进入实时模式会多出
+ * 状态栏、抽屉开合、窗口缩放），svg 按 `width:100%` 拉到新宽度而 viewBox 还是旧的，
+ * 图形与文字就被水平拉长 —— 实测实时模式下 viewBox 932 对渲染宽 1878，正好拉长 2 倍。
+ *
+ * 返回 0 说明容器尚未完成布局，调用方应跳过本次绘制。
+ */
+function chartWidth(el) {
+  return el ? el.clientWidth : 0;
 }
-function totalH(el) {
-  const svg = el.querySelector('svg');
-  return (svg ? svg.viewBox.baseVal.height : 0) || el.clientHeight || 0;
-}
+
+/** 画图的最小宽度门槛：低于它说明还没布局好，跳过比画歪更好（下一帧会再画）。 */
+const MIN_CHART_W = 40;
 
 function toast(msg, ms = 1600) {
   const t = $('toast');
@@ -327,11 +334,14 @@ function enterLive(icao) {
   $('btn-bookmark').hidden = true;
   closeLive();
 
-  // 立刻按新布局重绘一帧，别让界面空着等第一条推送
-  renderAll(true, hadReplaySnap);
-
+  // **先建流、再重绘**：重绘里任何异常都不该让推送连不上。
+  // 早先顺序相反（先 renderAll 再 new EventSource），一次渲染报错就让 EventSource
+  // 从未被创建，表现为"实时 → 回放 → 实时 之后画面停住"。
   const es = new EventSource('/api/live/stream');
   S.es = es;
+
+  // 立刻按新布局重绘一帧，别让界面空着等第一条推送
+  renderAll(true, hadReplaySnap);
 
   es.addEventListener('hello', (e) => {
     S.feed = JSON.parse(e.data);
@@ -476,7 +486,8 @@ function renderLiveTimeline() {
     host.innerHTML = '<div class="dim" style="font-size:12px;padding:8px">等待第一帧推送…</div>';
     return;
   }
-  const W = totalW(host.parentElement) || 1800;
+  const W = chartWidth(host);
+  if (W < MIN_CHART_W) return;
   const H = 96;
   const n = snaps.length;
   const padL = 10, padR = 10, padT = 24, laneH = 30;
@@ -575,22 +586,33 @@ function renderTopbar() {
  * 而 `enterLive()` 之前会把它清空 —— 若在这里直接 return，回放模式下按
  * 【实时】就会切出一块空白，直到下一次点击或窗口 resize 才补画。
  */
+/** 单个面板渲染失败不应让整个看板停摆。
+ *
+ * 这条防线是必要的：早先一个 `renderDecision` 的 TypeError 直接打断 renderAll，
+ * 症状却表现为"跑道面板不更新"——因为出问题的面板排在它前面。失败时打日志，
+ * 不静默吞掉，否则真正的 bug 会被藏起来。
+ */
+function safeRender(name, fn) {
+  try { fn(); } catch (err) { console.error(`[render] ${name} 失败:`, err); }
+}
+
 function renderAll(animated, hasSnap) {
   if (!S.snap && !hasSnap) return;
-  renderTopbar();
-  renderDecision(animated ? S.lastLevel : null);
-  if (S.snap) S.lastLevel = S.snap.decision.model.level;
-  renderRunways();
-  renderAttribution();
-  renderCrosswindChart();
-  if (S.mode === 'live') renderLiveTimeline(); else renderTimeline();
-  renderSeries();
-  renderLiveInfo();
+  safeRender('topbar', renderTopbar);
+  safeRender('decision', () => renderDecision(animated ? S.lastLevel : null));
+  const prevLevel = S.snap && S.snap.decision ? S.snap.decision.model.level : undefined;
+  if (prevLevel !== undefined) S.lastLevel = prevLevel;
+  safeRender('runways', renderRunways);
+  safeRender('attribution', renderAttribution);
+  safeRender('crosswind', renderCrosswindChart);
+  safeRender('timeline', () => (S.mode === 'live' ? renderLiveTimeline() : renderTimeline()));
+  safeRender('series', renderSeries);
+  safeRender('liveInfo', renderLiveInfo);
 }
 
 // ------------------------------------------------------------------ ② 主判定卡
 
-function renderDecision(prev) {
+function renderDecision(prevLevel) {
   const d = S.snap.decision;
   const m = d.model, r = d.rule;
 
@@ -674,8 +696,11 @@ function renderDecision(prev) {
 
   renderLatency();
 
-  // 等级跳变闪烁 —— 演示视频最值钱的 3 秒
-  if (prev && prev.decision.model.level !== m.level) {
+  // 等级跳变闪烁 —— 演示视频最值钱的 3 秒。
+  // `prevLevel` 是**等级数字**（renderAll 传的是 S.lastLevel），不是 decision 对象；
+  // 早先这里写成 `prev.decision.model.level`，等级为 1/2 时对数字取属性得到 undefined，
+  // 再读 .model 抛 TypeError，把整个 renderAll 打断 —— 后面所有面板都不再更新。
+  if (prevLevel !== null && prevLevel !== undefined && prevLevel !== m.level) {
     card.classList.remove('flash');
     void card.offsetWidth;
     card.classList.add('flash');
@@ -763,7 +788,8 @@ function renderCrosswindChart() {
   if (!host || !S.snap) return;
   const rows = S.snap.runways;
   const thr = S.snap.history.thresholds;
-  const W = totalW(host.parentElement) || 620;
+  const W = chartWidth(host);
+  if (W < MIN_CHART_W) return;
 
   const vals = rows.map((r) => r.abs_crosswind ?? 0);
   const unit = (v) => num(v, 1);
@@ -875,7 +901,8 @@ function renderAttribution() {
 function renderTimeline() {
   const host = $('timeline');
   if (!S.frames.length) return;
-  const W = totalW(host.parentElement) || 1800;
+  const W = chartWidth(host);
+  if (W < MIN_CHART_W) return;
   const H = 96;
   const padL = 10, padR = 10, padT = 22, laneH = 30;
 
@@ -977,7 +1004,8 @@ function renderSeries() {
 function drawSeries(host, data, lines) {
   if (!host) return;
   if (!data || !data.length) { host.innerHTML = '<div class="dim" style="font-size:11px">无数据</div>'; return; }
-  const W = totalW(host.parentElement) || 620;
+  const W = chartWidth(host);
+  if (W < MIN_CHART_W) return;
   const H = 58;
   const padL = 26, padR = 6, padT = 6, padB = 10;
 

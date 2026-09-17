@@ -24,7 +24,7 @@
 | C3 | 每个样本**内部**是连续 96×15min = 24h | 底部可画真·连续 24h 曲线（高质量素材） |
 | C4 | test 400 帧：正常 359 / 受限 38 / 危险 3 | 必须做危险帧书签，否则录屏找不到危险时刻 |
 | C5 | `pred.level` 与 `window.risk_level` 天然共存 | 双口径视图零成本 |
-| C6 | `RunwayState` 无 severity 字段 | 阈值刻度在后端补算 |
+| C6 | `RunwayWind` 无 severity 字段 | 阈值刻度在后端补算 |
 | C7 | CPU 单样本 ≈25–37 ms | 时延条标注设备；模型输出需**缓存**，不可每帧重算全量 |
 
 ---
@@ -162,7 +162,8 @@ rule_level  = window.risk_level   # 规则口径（业务阈值）
 
 ## 7. 数据契约 → 组件映射（已实测核对）
 
-核对脚本：`python scripts/probe_fields.py --data_dir subset/finetune --split test`
+核对方式：`python -m aic.web ... --meta-only` 打印后端全部元信息；
+数据契约本身由 `tests/test_interfaces.py` 覆盖。
 
 | UI 元素 | 字段 | 状态 |
 |---|---|---|

@@ -16,6 +16,11 @@ RUNWAY_FEATURES: List[str] = [
     "humidity", "dewpoint", "hour_sin", "hour_cos", "month_sin", "month_cos",
 ]
 
+# 风矢量的列下标。由 RUNWAY_FEATURES 推导而非写死数字，
+# 保证特征表一旦调整，所有消费方自动跟着走。
+WIND_X_COL: int = RUNWAY_FEATURES.index("wind_x")
+WIND_Y_COL: int = RUNWAY_FEATURES.index("wind_y")
+
 # METAR 连续量顺序，见数据集 README「Exogenous features」表
 EXO_CONTINUOUS: List[str] = ["visibility", "cloud_height", "gust_speed"]
 

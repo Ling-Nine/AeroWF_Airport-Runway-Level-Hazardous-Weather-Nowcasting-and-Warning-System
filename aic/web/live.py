@@ -29,7 +29,7 @@ import queue
 import threading
 import time
 from collections import deque
-from typing import Any, Callable, Deque, Dict, List, Optional
+from typing import Any, Deque, Dict, List, Optional
 
 import numpy as np
 
@@ -109,9 +109,13 @@ class LiveFeed:
         self._compute_ms: Deque[float] = deque(maxlen=60)
         self._state = "idle"          # idle | warming | feeding | paused | done | error
         self._error = ""
-        self._history: Deque[Dict[str, Any]] = deque(maxlen=240)   # 供 /api/live/history
 
     # ------------------------------------------------------------------ 查询
+
+    @property
+    def initial_pos(self) -> int:
+        """初始帧位置（机场内序号），启动横幅与 /api/live/status 都用它。"""
+        return self._initial_pos
 
     @property
     def rate_label(self) -> str:
@@ -156,10 +160,6 @@ class LiveFeed:
                 ),
             }
 
-    def recent(self, n: int = 60) -> List[Dict[str, Any]]:
-        with self._lock:
-            return list(self._history)[-n:]
-
     # ------------------------------------------------------------------ 订阅
 
     def subscribe(self) -> _Subscriber:
@@ -197,6 +197,9 @@ class LiveFeed:
             self._pause.clear()
             self._stop.clear()
             if self._thread is None or not self._thread.is_alive():
+                # 线程刚起来、第一次 tick 还没跑完，若此处不置状态，
+                # start() 返回的 status 会显示 "idle"，看起来像没启动成功。
+                self._state = "warming"
                 self._started_at = time.time()
                 self._thread = threading.Thread(
                     target=self._run, name="aic-live-feed", daemon=True)
@@ -283,16 +286,25 @@ class LiveFeed:
 
             pos = self._pos
             self._pos += 1
-            if self._live is None:
+
+            # 跑道数与机场绑定，换机场必须**重建**实时缓冲。
+            # `LiveStreamSource` 在构造时就固定了 icao 与 num_runways，复用它会把新机场的
+            # 观测按旧机场的跑道数切片、并用旧机场的跑道方位算侧风 —— 数据静默错位。
+            # （实测 ZBAA(3 跑道) → ZBAD(4 跑道) 后，快照仍报 3 条跑道且编号是 ZBAA 的。）
+            num = self.state.window_at(self.icao, pos).num_runways
+            if (self._live is None
+                    or self._live.icao != self.icao
+                    or self._live.num_runways != num):
                 self._live = LiveStreamSource(
                     self.state.source,
-                    num_runways=self.state._windows[self.icao][pos].num_runways,
+                    num_runways=num,
                     icao=self.icao,     # 必须显式传：多机场载入时参照源[0] 不一定是本机场
                 )
+                self._last_obs_ts = None
                 self._state = "warming"
 
             # 跨度大（非 15 分钟相邻）时缓冲必须重建，否则会把不相邻的观测拼成一个窗口
-            refs = self.state._frames.get(self.icao) or []
+            refs = self.state.frame_refs(self.icao)
             if pos > 0 and not refs[pos].contiguous:
                 self._live.reset()
                 self._last_obs_ts = None
@@ -318,16 +330,6 @@ class LiveFeed:
             self._state = "feeding"
 
         payload = self._last_payload()
-        with self._lock:
-            self._history.append({
-                "timestamp": payload["frame"]["timestamp"],
-                "model_level": payload["decision"]["model"]["level"],
-                "model_name": payload["decision"]["model"]["name"],
-                "rule_level": payload["decision"]["rule"]["level"],
-                "confidence": payload["decision"]["model"]["confidence"],
-                "consistency": payload["decision"]["consistency"]["state"],
-                "buffered": self._live.buffered if self._live else 0,
-            })
         self._broadcast({"event": "snapshot", "data": payload})
         return True
 

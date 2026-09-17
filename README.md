@@ -40,7 +40,6 @@ aic/
 scripts/train.py              训练
 scripts/demo.py               演示入口（终端）
 scripts/run_dashboard.ps1     看板一键启动器（环境/数据/端口自检 + 参数拼装）
-scripts/probe_fields.py       看板字段自检（只读）
 scripts/fit_bounds.py         从训练集拟合归一化 bounds（完整数据集上建议重跑）
 scripts/capture_ui.mjs        无头浏览器抓图 + 页面自检（需 node，仅验收用）
 tests/test_interfaces.py      32 项接口与数值测试（不依赖数据文件）
@@ -52,9 +51,11 @@ dashboard.bat                 启动器入口（双击即可）
 
 ## 快速开始
 
-> ⚠️ **必须用 `python`，不要用 `py`。**
-> 本机 `python` 是 3.11.9 + numpy 2.4.1 + torch 2.14.0（可用），
-> 而 `py` 是 3.14 且**没有 torch**（README 早期的"必须用 py"在本机已失效）。
+> ⚠️ **本机两套解释器都不完整，按用途选**（详见文末「环境」节）：
+> - **`py`（3.13 + numpy 2.3.1 + torch 2.9.0+cpu）** —— 能读数据、能推理，**看板与 demo 用它**，但上不了卡；
+> - **`python`（3.8 + numpy 1.22 + torch 2.1.0+cu118）** —— 有 GPU，但**读不了已发布的 npy**（numpy 2.x pickle）。
+>
+> 要训练请先按「环境」节统一成一个环境，否则只能用 `py` 在 CPU 上慢慢跑。
 >
 > ⚠️ **在 PowerShell 里请逐行执行，不要把整段连同 `\` 续行一起粘贴。**
 > 反斜杠续行是 bash 语法，PowerShell 会把下一行当成新命令。
@@ -72,7 +73,7 @@ dashboard.bat                 启动器入口（双击即可）
 
 启动器（`dashboard.bat` → `scripts/run_dashboard.ps1`）自动完成：
 
-- **挑解释器**：逐个验证 `torch` 是否可用（本机 `py` 是 3.14 无 torch，会自动跳过并用 `python`）；
+- **挑解释器**：逐个验证 `torch` 与数据读取是否可用（本机 `python` 是 3.8 + numpy 1.22，读不了已发布 npy，会自动跳过并用 `py`）；
 - **探测完整数据集**：按目录结构找（不写死 git-annex 的内容哈希），可用环境变量 `AIC_FULL_DATA` 覆盖；
 - **自动切归一化参数**：完整数据集用 `weights/bounds_full.json`，子集用 `weights/bounds.json`；
 - **端口占用顺延**、控制台 UTF-8（避免中文乱码）、打印本次实际使用的配置与三个访问地址
@@ -82,28 +83,25 @@ dashboard.bat                 启动器入口（双击即可）
 
 ```bash
 # 0) 依赖
-py -m pip install -r requirements.txt
+python -m pip install -r requirements.txt
 
 # 1) 训练（数据目录里放 *.npy）
-py scripts/train.py --data_dir subset/finetune --epochs 20 --batch_size 16
+python scripts/train.py --data_dir subset/finetune --epochs 20 --batch_size 16
 
 # 2) 看系统长什么样（用训练好的权重回放一段真实时间窗）
-py scripts/demo.py --data_dir subset/finetune --split val --checkpoint weights/risk_best.pth --replay ZBAA --limit 40
+python scripts/demo.py --data_dir subset/finetune --split val --checkpoint weights/risk_best.pth --replay ZBAA --limit 40
 
 # 3) 只看链路是否通（随机权重，输出无意义）
-py scripts/demo.py --data_dir subset/finetune --limit 5
+python scripts/demo.py --data_dir subset/finetune --limit 5
 
 # 4) 打开可视化看板（浏览器，1920×1080 优先）
 python -m aic.web --data_dir subset/finetune --split test --checkpoint weights/risk_best.pth --port 8848
 #    然后访问 http://127.0.0.1:8848/
-#    深链直接跳帧（index 是机场内序号 0~99）：http://127.0.0.1:8848/?icao=ZBAD&i=25
+#    深链直接跳帧（index 是机场内序号）：http://127.0.0.1:8848/?icao=ZBAD&i=25
 #    直接进实时模式（录屏用）：http://127.0.0.1:8848/?mode=live&icao=ZBAD
 
-# 5) 看板字段自检（只读，确认数据契约与 UI 映射无遗漏）
-py scripts/probe_fields.py --data_dir subset/finetune --split test
-
-# 6) 跑测试
-py -m pytest tests -q
+# 5) 跑测试
+python -m pytest tests -q
 ```
 
 ### 看板的两种模式
@@ -183,8 +181,7 @@ python -m aic.web --data_dir $FULL ... --live-rate 900 --live-icao ZBAD --live-f
 完整数据集 ZBAA test 的危险帧位置（规则口径，共 37 个）：`i=454, 508, 551, 892, 935, 988, 1030 …`
 （`i` 是机场内序号，可直接用于深链 `?icao=ZBAA&i=892`）
 
-> ⚠️ **看板必须用 `python` 启动。** 本机 `py` 指向 3.14 且**没有 torch**，
-> 实测可用的是 `python`（3.11.9 + numpy 2.4.1 + torch 2.14.0+cpu）。
+> ⚠️ **看板用 `py` 启动**（本机 `py` 是 3.13 + numpy 2.3.1 + torch 2.9.0+cpu，能读数据且能推理）。
 > 看板只用标准库 `http.server`，**不引入任何新依赖**，断网可跑。
 
 数据放在 `subset/finetune/`（每机场 500/100/100 条）。若目录不存在，从数据集发布页

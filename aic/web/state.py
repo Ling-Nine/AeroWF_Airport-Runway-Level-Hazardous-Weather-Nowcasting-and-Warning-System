@@ -31,13 +31,15 @@ import numpy as np
 from ..config import RISK_DANGER, RISK_LEVELS, RISK_NORMAL, RISK_RESTRICTED, SystemConfig
 from ..data.preprocess import ChannelMinMax
 from ..data.risk_labels import RiskThresholds
-from ..data.runway_heading import decompose_wind, runway_headings, wind_vector_to_dir
+from ..data.runway_heading import (
+    decompose_runways,
+    headings_for_icao,
+    runway_wind_series,
+)
 from ..data.schema import Window
 from ..data.source import NpyWindowSource
 from ..inference.predictor import Prediction
 from ..system.risk import LEVEL_ACTION
-
-WIND_X_COL, WIND_Y_COL = 1, 2
 
 #: 等级 -> Web 十六进制色（`aic.system.risk.LEVEL_COLOR` 是 ANSI 转义，不能直接用于 Web）
 LEVEL_HEX: Dict[int, str] = {
@@ -179,7 +181,6 @@ class DashboardState:
         self._frames: Dict[str, List[FrameRef]] = {}
         self._windows: Dict[str, List[Window]] = {}
         self._latency: Dict[str, Dict[str, float]] = {}
-        self._headings_cache: Dict[str, Any] = {}
 
         self._build_index()
 
@@ -249,7 +250,7 @@ class DashboardState:
             )
         return self._predictor
 
-    def _ensure_preds(self, icao: str) -> None:
+    def ensure_preds(self, icao: str) -> None:
         """惰性预热：某机场第一次被访问时，一次性算完它全部帧。"""
         if icao in self._preds:
             return
@@ -308,21 +309,37 @@ class DashboardState:
             "runways": {icao: self._designators(icao) for icao in self.airports()},
             "caveats": [
                 "模型输出为**机场级**风险；跑道级细节（侧风/顶风）来自物理计算，不经过模型。",
-                f"样本采样间隔中位数约 7 小时，**不是连续 15 分钟序列**，时间轴已按实际采样点绘制。",
+                self._sampling_caveat(),
                 "RiskThresholds 为占位值，上生产前须替换为机场实际运行标准并留存依据。",
                 "跑道方位角磁差为 0，跑道下标与编号的对应关系为假定值，未按 AIP 核实。",
                 "每个样本的 24h 曲线取自该窗口内部 96 个真实时间步，是连续的。",
             ],
         }
 
+    def _sampling_caveat(self) -> str:
+        """采样密度的说明 —— 按**实际数据**判断，不写死。
+
+        抽样子集（`subset/`）相邻窗口间隔中位数可达数小时；完整数据集是连续
+        15 分钟滑窗。早先这里硬编码了"约 7 小时"，指向完整数据集时就是错的。
+        """
+        gaps = sorted(r.gap_min for frames in self._frames.values()
+                      for r in frames if r.gap_min > 0)
+        if not gaps:
+            return "每个机场只有一个采样点，无法判断采样密度。"
+        median = gaps[len(gaps) // 2]
+        if median <= GAP_THRESHOLD_MIN:
+            return f"相邻窗口间隔中位数 {median} 分钟，**是连续滑窗**，时间轴按真实采样点绘制。"
+        return (f"相邻窗口间隔中位数 {median} 分钟（约 {median / 60:.1f} 小时）—— "
+                f"这是**抽样子集**，不是连续 15 分钟序列；时间轴按实际采样点绘制，"
+                f"帧间跳跃在实时模式下会显式标出。")
+
     def _designators(self, icao: str) -> List[Dict[str, Any]]:
         ws = self._windows.get(icao) or []
         if not ws:
             return []
         num = ws[0].num_runways
-        try:
-            hs = runway_headings(icao, num, warn_unverified=False)
-        except (KeyError, ValueError):
+        hs = headings_for_icao(icao, num)
+        if hs is None:
             return [{"index": k, "designator": f"#{k}", "heading_true_deg": None,
                      "verified": False} for k in range(num)]
         return [{"index": h.index, "designator": h.designator,
@@ -334,6 +351,21 @@ class DashboardState:
     def frames(self, icao: str) -> List[Dict[str, Any]]:
         frames = self._frames.get(icao, [])
         return [f.to_dict() for f in frames]
+
+    def frame_refs(self, icao: str) -> List[FrameRef]:
+        """帧元信息（内部对象，含 gap_min / contiguous）—— 供实时流推进使用。
+
+        与 `frames()` 的区别：`frames()` 返回给前端的 dict 视图（每次重建），
+        本方法返回内部列表本身，用于逐 tick 的高频读取。
+        """
+        return self._frames.get(icao, [])
+
+    def window_at(self, icao: str, pos: int) -> Window:
+        """第 `pos` 个窗口（机场内序号）。"""
+        ws = self._windows.get(icao)
+        if not ws or not (0 <= pos < len(ws)):
+            raise IndexError(f"{icao} 没有第 {pos} 个窗口（共 {len(ws or [])} 个）")
+        return ws[pos]
 
     def find_runs(self, icao: str, min_len: int = 2) -> List[Dict[str, Any]]:
         """找出采样最密的连续帧区段。
@@ -425,7 +457,7 @@ class DashboardState:
         return out
 
     def latency(self, icao: str) -> Dict[str, Any]:
-        self._ensure_preds(icao)
+        self.ensure_preds(icao)
         return {
             "airport": icao,
             "stats": self._latency.get(icao, {}),
@@ -434,24 +466,6 @@ class DashboardState:
         }
 
     # ------------------------------------------------------------------ 快照
-
-    def _headings(self, icao: str, num: int):
-        """跑道方位角（带缓存）。
-
-        `num` 非法（≤0）时**直接返回 None 且不写缓存** —— 否则一个错误的
-        跑道数会把 `(icao, num)` 缓存成 None，之后正确的调用也拿到 None，
-        表现为"跑道显示成 #0、顶风/侧风全是空"。
-        """
-        if not num or num <= 0:
-            return None
-        key = f"{icao}:{num}"
-        if key not in self._headings_cache:
-            try:
-                self._headings_cache[key] = runway_headings(icao, num, warn_unverified=False)
-            except (KeyError, ValueError):
-                # 真实失败（跑道表缺失或跑道数不匹配）→ 缓存 None，避免反复抛异常
-                self._headings_cache[key] = None
-        return self._headings_cache[key]
 
     def snapshot(self, icao: str, i: int) -> Dict[str, Any]:
         """第 `i` 帧（数据源序号）的完整快照。"""
@@ -463,7 +477,7 @@ class DashboardState:
         if pos is None:
             raise KeyError(f"{icao} 没有序号 {i} 的帧")
 
-        self._ensure_preds(icao)
+        self.ensure_preds(icao)
         w = ws[pos]
         pred = self._preds[icao][pos]
         return self._assemble(icao, w, pred, pos=pos, total=len(refs),
@@ -499,7 +513,7 @@ class DashboardState:
         """
         runways = self._runway_rows(w)
         refs = self._frames.get(icao) or []
-        history = self._history(w, refs, include_points=False)
+        history = self._history(w, refs)
         decision = self._decision(w, pred)
         attribution = self._attribution_items(pred, runways)
 
@@ -547,49 +561,38 @@ class DashboardState:
         except Exception:  # pragma: no cover
             return {"start": "", "end": ""}
 
-    @staticmethod
-    def _window_start(w: Window) -> str:
-        """兼容旧调用：返回窗口起点。"""
-        return DashboardState._window_bounds(w)["start"]
-
     def _runway_rows(self, w: Window) -> List[Dict[str, Any]]:
-        """跑道风分解表 —— 纯物理计算，模型不参与。"""
+        """跑道风分解表 —— 纯物理计算，模型不参与。
+
+        物理量来自 `aic.data.runway_heading.decompose_runways`（与规则标签、
+        终端归因共用同一份实现）；这里只补看板需要的阈值与比值。
+        """
         th = self.thresholds
-        hs = self._headings(w.icao, w.num_runways)
-        raw = w.runway_raw[: w.num_runways, -1, :]
+        winds = decompose_runways(
+            w.runway_raw, w.num_runways, headings_for_icao(w.icao, w.num_runways)
+        )
         rows: List[Dict[str, Any]] = []
-        for k in range(w.num_runways):
-            wx, wy = float(raw[k, WIND_X_COL]), float(raw[k, WIND_Y_COL])
-            speed = math.hypot(wx, wy)
-            direction = wind_vector_to_dir(wx, wy)
-            designator = hs[k].designator if hs else f"#{k}"
-            heading = hs[k].heading_true_deg if hs else None
-            row: Dict[str, Any] = {
-                "index": k,
-                "designator": designator,
-                "heading_true_deg": _f(heading, 1),
-                "wind_speed": _f(speed, 1),
-                "wind_dir": _f(direction, 0),
-                "headwind": None, "crosswind": None, "tailwind": None,
-                "crosswind_ratio": None,
+        for rw in winds:
+            ratio = rw.crosswind_ratio(th.crosswind_restricted_ms)
+            rows.append({
+                "index": rw.index,
+                "designator": rw.designator,
+                "heading_true_deg": _f(rw.heading_true_deg, 1),
+                "wind_speed": _f(rw.wind_speed, 1),
+                "wind_dir": _f(rw.wind_dir, 0),
+                "headwind": _f(rw.headwind, 1),
+                "crosswind": _f(rw.crosswind, 1),
+                "tailwind": _f(rw.tailwind, 1),
+                "abs_crosswind": _f(rw.abs_crosswind, 1),
+                "crosswind_ratio": _f(ratio, 3),
+                "over_restricted": bool(ratio is not None and ratio >= 1.0),
+                "over_danger": bool(rw.abs_crosswind is not None
+                                    and rw.abs_crosswind >= th.crosswind_danger_ms),
                 "threshold_restricted": _f(th.crosswind_restricted_ms, 1),
                 "threshold_danger": _f(th.crosswind_danger_ms, 1),
                 "source": "物理计算（wind_x/wind_y 分解到跑道坐标系）",
-                "verified": bool(hs[k].verified) if hs else False,
-            }
-            if heading is not None:
-                d = decompose_wind(speed, direction, heading)
-                ratio = d["abs_crosswind"] / max(th.crosswind_restricted_ms, 1e-6)
-                row.update({
-                    "headwind": _f(d["headwind"], 1),
-                    "crosswind": _f(d["crosswind"], 1),
-                    "tailwind": _f(d["tailwind"], 1),
-                    "abs_crosswind": _f(d["abs_crosswind"], 1),
-                    "crosswind_ratio": _f(ratio, 3),
-                    "over_restricted": bool(ratio >= 1.0),
-                    "over_danger": bool(d["abs_crosswind"] >= th.crosswind_danger_ms),
-                })
-            rows.append(row)
+                "verified": rw.verified,
+            })
         return rows
 
     def _attribution_items(self, pred: Prediction,
@@ -658,44 +661,25 @@ class DashboardState:
             },
         }
 
-    def _history(self, w: Window, refs: List[FrameRef],
-                 include_points: bool = False) -> Dict[str, Any]:
+    def _history(self, w: Window, refs: List[FrameRef]) -> Dict[str, Any]:
         """时间轴 + 24h 物理曲线。
 
-        `series` 是**该窗口内部 96 个真实时间步**（连续）；
-        采样帧列表由 `/api/frames` 单独下发，快照默认不重复携带（省 ~60 KB/帧）。
+        `series` 是**该窗口内部 96 个真实时间步**（连续）。采样帧列表由
+        `/api/frames` 单独下发，快照不重复携带它（否则每帧多背 ~60 KB）。
         """
         num = w.num_runways
-        raw = w.runway_raw[:num, :, :]
-        hs = self._headings(w.icao, num)
-        steps = raw.shape[1]
-
-        wind_speed: List[float] = []
-        crosswind: List[float] = []
-        for t in range(steps):
-            sp = [math.hypot(float(raw[k, t, WIND_X_COL]), float(raw[k, t, WIND_Y_COL]))
-                  for k in range(num)]
-            wind_speed.append(round(max(sp), 2) if sp else 0.0)
-            if hs is None:
-                continue
-            cross = []
-            for k in range(num):
-                wx, wy = float(raw[k, t, WIND_X_COL]), float(raw[k, t, WIND_Y_COL])
-                s = math.hypot(wx, wy)
-                d = wind_vector_to_dir(wx, wy)
-                cross.append(abs(s * math.sin(math.radians(
-                    (d - hs[k].heading_true_deg) % 360.0))))
-            crosswind.append(round(max(cross), 2) if cross else 0.0)
-
+        speeds, crosses = runway_wind_series(
+            w.runway_raw, num, headings_for_icao(w.icao, num)
+        )
         th = self.thresholds
         return {
             "series": {
-                "n": steps,
+                "n": w.runway_raw.shape[1],
                 "step_min": 15,
                 "start": self._window_bounds(w)["start"],
                 "end": self._window_bounds(w)["end"],
-                "wind_speed": wind_speed,
-                "crosswind": crosswind if len(crosswind) == steps else [],
+                "wind_speed": [round(float(x), 2) for x in speeds],
+                "crosswind": [round(float(x), 2) for x in crosses],
                 "source": "窗口内 96 个真实时间步（runway_raw → 跑道坐标系分解，逐跑道取最严）",
                 "note": "这两条曲线是窗口内部连续观测（96 点 × 15 min）。",
             },
@@ -709,7 +693,6 @@ class DashboardState:
                 "ceiling_restricted": _f(th.ceiling_restricted_ft, 0),
                 "ceiling_danger": _f(th.ceiling_danger_ft, 0),
             },
-            "points": [r.to_dict() for r in refs] if include_points else None,
             "current_pos": next((k for k, r in enumerate(refs) if r.index == w.index), 0),
             "total": len(refs),
         }

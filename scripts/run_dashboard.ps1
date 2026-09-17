@@ -4,8 +4,9 @@
     AIC · 跑道级危险天气临近预警看板 —— 一键启动器。
 
 .DESCRIPTION
-    自动完成：解释器选择（本机 py 没有 torch，必须用 python）、数据/权重/归一化参数
-    定位、端口占用处理、命令拼装与回显。支持「回放」与「实时」两种模式。
+    自动完成：解释器选择（需同时满足「能 import torch」与「numpy >= 2」，否则读不了
+    数据集发布的 npy）、数据/权重/归一化参数定位、端口占用处理、命令拼装与回显。
+    支持「回放」与「实时」两种模式。
 
     设计取舍：
       · 不做 venv/pip 安装，也不改任何数据 —— 只负责"把正确的命令用正确的参数跑起来"；
@@ -153,21 +154,46 @@ function Show-Usage {
 # ------------------------------------------------------------------ 环境体检
 
 function Get-PythonPath {
-    # 本机实测：py = 3.14（无 torch），python = 3.11.9（有 numpy+torch）。
-    # 因此优先 python，并逐个验证 torch 是否可用。
+    # 判据有两条，缺一不可：
+    #   1) 能 import torch（界面要跑推理）
+    #   2) numpy 主版本 >= 2
+    # 第 2 条是硬要求：数据集发布的 .npy 是 **numpy 2.x 序列化**的，内部引用
+    # `numpy._core`；numpy 1.x 载入会直接抛 ModuleNotFoundError。
+    # 只验第 1 条会挑到"有 torch 但读不了数据"的解释器 —— 这正是此前的故障。
+    #
+    # 本机实测：
+    #   py     = 3.13 + numpy 2.3.1 + torch 2.9.0+cpu     → 满足，用它
+    #   python = 3.8  + numpy 1.22.3 + torch 2.1.0+cu118  → numpy 太旧，不能用
+    # 单行 + 只用单引号：PowerShell 把参数传给原生 exe 时会吞掉双引号，
+    # 多行 here-string 也会被拆坏，故这里刻意压成一行、内部不用 "。
+    $probe = "import sys,numpy,torch;print(sys.version.split()[0],torch.__version__,numpy.__version__);sys.exit(0 if int(numpy.__version__.split('.')[0])>=2 else 3)"
     $cands = @()
     if ($env:AIC_PYTHON) { $cands += $env:AIC_PYTHON }
+    $cands += 'py'
     $cands += 'python'
-    $cmd = Get-Command python -ErrorAction SilentlyContinue
-    if ($cmd) { $cands += $cmd.Source }
+
+    $script:PyRejected = @()
     foreach ($c in ($cands | Select-Object -Unique)) {
         if (-not $c) { continue }
+        $exe = $c
+        if (-not (Test-Path $c)) {
+            $cmd = Get-Command $c -ErrorAction SilentlyContinue
+            if (-not $cmd) { continue }
+            $exe = $cmd.Source
+        }
         try {
-            $out = & $c -c "import sys,torch,numpy;print(sys.version.split()[0],torch.__version__,numpy.__version__)" 2>$null
+            $out = & $exe -c $probe 2>$null
             if ($LASTEXITCODE -eq 0 -and $out) {
-                return @{ Exe = $c; Info = ($out | Select-Object -First 1) }
+                return @{ Exe = $exe; Info = ($out | Select-Object -First 1) }
             }
-        } catch {}
+            if ($out) {
+                $script:PyRejected += "$exe  →  $($out | Select-Object -First 1)（numpy < 2，读不了已发布 npy）"
+            } else {
+                $script:PyRejected += "$exe  →  无法 import torch/numpy"
+            }
+        } catch {
+            $script:PyRejected += "$exe  →  $($_.Exception.Message)"
+        }
     }
     return $null
 }
@@ -228,9 +254,11 @@ Write-Head '环境'
 
 $py = Get-PythonPath
 if (-not $py) {
-    Write-Bad '找不到带 torch 的 Python 解释器。'
-    Write-Host '    本机 py(3.14) 没有 torch，请确认 python 可用：' -ForegroundColor DarkGray
-    Write-Host '      python -c "import torch,numpy;print(torch.__version__,numpy.__version__)"' -ForegroundColor DarkGray
+    Write-Bad '找不到可用的 Python 解释器。'
+    Write-Host '    需要同时满足：能 import torch，且 numpy >= 2。' -ForegroundColor DarkGray
+    Write-Host '    （数据集发布的 .npy 是 numpy 2.x 序列化的，numpy 1.x 载入会报 numpy._core 缺失）' -ForegroundColor DarkGray
+    foreach ($r in $script:PyRejected) { Write-Host "      x $r" -ForegroundColor DarkGray }
+    Write-Host '    用环境变量 AIC_PYTHON 可指定解释器路径。' -ForegroundColor DarkGray
     exit 1
 }
 Write-Item '解释器' "$($py.Exe)  ($($py.Info))" 'Green'
@@ -295,7 +323,7 @@ if ($Bounds -and -not (Test-Path $Bounds)) {
 }
 
 Write-Item '数据目录' $DataDir 'Gray'
-Write-Item '数据集' $(if ($Profile -eq 'full') { '完整数据集（连续 15 分钟滑窗）' } else { '抽样子集（间隔约 7 小时）' }) $(if ($Profile -eq 'full') { 'Green' } else { 'Yellow' })
+Write-Item '数据集' $(if ($Profile -eq 'full') { '完整数据集（连续 15 分钟滑窗）' } else { '抽样子集（非连续滑窗，间隔以界面提示为准）' }) $(if ($Profile -eq 'full') { 'Green' } else { 'Yellow' })
 Write-Item '机场' ($airports -join ', ')
 Write-Item '划分' $Split
 Write-Item '权重' $(if ($Checkpoint) { $Checkpoint } else { '(随机初始化 · 仅联调)' }) $(if ($Checkpoint) { 'Gray' } else { 'Yellow' })
@@ -341,7 +369,7 @@ if ($Mode -eq 'live') {
     if ($NoLoop) { $argList += '--no-loop' }
 }
 
-$preview = 'python ' + ($argList -join ' ')
+$preview = (Split-Path -Leaf $py.Exe) + ' ' + ($argList -join ' ')
 Write-Item '模式' $(if ($Mode -eq 'live') { '实时流（SSE 推送 · 观测攒帧 → 真实推理）' } else { '历史回放（键盘逐帧）' }) 'Green'
 if ($Mode -eq 'live') {
     $rateNote = if ([math]::Abs($LiveRate - 900) -lt 1) { '1:1 真实节奏（15 分钟/条）' } else { "调度压缩 $([math]::Round(900/$LiveRate))×（$LiveRate 秒/条）" }

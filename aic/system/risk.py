@@ -55,7 +55,7 @@ def format_prediction(pred: Prediction, use_color: bool = True) -> str:
     if pred.runway_states:
         lines.append("  跑道状态：")
         for rs in pred.runway_states:
-            if rs.crosswind != rs.crosswind:  # NaN
+            if not rs.usable:
                 lines.append(f"    {rs.designator:<10} 风 {rs.wind_dir:.0f}°/{rs.wind_speed:.1f} m/s"
                              f"  (缺方位角，未做跑道分解)")
             else:

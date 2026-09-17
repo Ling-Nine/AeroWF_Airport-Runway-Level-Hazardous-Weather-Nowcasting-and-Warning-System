@@ -7,6 +7,15 @@ last.pth
 
 # ---- Python ----
 __pycache__/
+*.py[codz]
+*.egg-info/
+.pytest_cache/
+.ipynb_checkpoints/
+
+# ---- 虚拟环境 ----
+.venv/
+venv/
+env/
 
 # ---- 编辑器 / 工具 ----
 .claude/
@@ -18,6 +27,10 @@ __pycache__/
 *.log
 *.tmp
 .env
+
+# ---- 实验性训练产物（正式权重 weights/ 与数据 subset/ 是随仓库提供的，不忽略）----
+weights_*/
+runs/
 
 # ---- 看板截图（验收留档，可随时用无头浏览器重生成）----
 shot*.png
