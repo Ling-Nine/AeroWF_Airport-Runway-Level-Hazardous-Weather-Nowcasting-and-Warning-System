@@ -1,4 +1,4 @@
-#requires -version 5.1
+﻿#requires -version 5.1
 <#
 .SYNOPSIS
     AIC · 跑道级危险天气临近预警看板 —— 一键启动器。
