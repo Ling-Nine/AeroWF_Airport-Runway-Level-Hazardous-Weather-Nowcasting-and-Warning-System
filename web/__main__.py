@@ -30,7 +30,8 @@ def parse_args(argv=None):
     p = argparse.ArgumentParser(prog="python -m web",
                                 description="AIC · 跑道级危险天气临近预警看板")
     p.add_argument("--data-dir", default="data/finetune", help="数据目录（含 *.npy）")
-    p.add_argument("--split", default="test", choices=["train", "val", "test"])
+    p.add_argument("--split", default="all", choices=["train", "val", "test", "all"],
+                   help="all = 三份按时序合并成一条连续时间轴（默认，用于按开始时间往后看）")
     p.add_argument("--checkpoint", default=os.path.join(DEFAULT_WEIGHTS, "risk.pth"),
                    help="风险分类头权重")
     p.add_argument("--forecast-checkpoint",
@@ -47,7 +48,10 @@ def parse_args(argv=None):
     p.add_argument("--device", default="auto", help="auto | cpu | cuda")
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8848)
-    p.add_argument("--warm", action="store_true", help="启动时预热全部机场的预测")
+    p.add_argument("--warm", action="store_true",
+                   help="启动时预热各机场**前若干帧**（全量数据下预热整个机场要 33 s，已无意义）")
+    p.add_argument("--warm-frames", type=int, default=672,
+                   help="--warm 每个机场预热多少帧（默认 672 = 7 天）")
     p.add_argument("--quiet", action="store_true", help="不打印启动横幅")
     p.add_argument("--meta-only", action="store_true", help="只打印元信息后退出（自检用）")
     p.add_argument("--no-live", action="store_true", help="关闭实时推送（只保留历史回放）")
@@ -122,8 +126,9 @@ def main(argv=None) -> int:
 
     if args.warm:
         for icao in state.airports():
-            print(f"预热 {icao} … {len(state.frames(icao))} 帧")
-            state.ensure_preds(icao)
+            info = state.range_info(icao)
+            n = state.ensure_preds(icao, frames=args.warm_frames)
+            print(f"预热 {icao} … 载入索引 {info['total']} 帧，算好前 {n} 帧")
 
     feed = None
     if not args.no_live:

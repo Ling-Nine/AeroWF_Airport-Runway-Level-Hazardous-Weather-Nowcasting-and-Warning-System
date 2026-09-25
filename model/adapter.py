@@ -25,7 +25,7 @@ import os
 import re
 import sys
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterator, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence
 
 import numpy as np
 
@@ -254,6 +254,10 @@ def _airport_of(path: str) -> str:
     return m.group(1)
 
 
+#: `split` 的合法取值：三个单 split，外加 `all`（三份按时序合并成一条连续时间轴）
+SPLIT_CHOICES: tuple = tuple(SPLITS) + ("all",)
+
+
 def _discover(data_dir: str, airports: Optional[Sequence[str]] = None) -> List[str]:
     found = sorted(os.path.join(data_dir, n) for n in os.listdir(data_dir)
                    if n.endswith("_train.npy"))
@@ -267,6 +271,12 @@ def _discover(data_dir: str, airports: Optional[Sequence[str]] = None) -> List[s
             raise FileNotFoundError(f"没有这些机场：{unknown}；可用：{sorted(have)}")
         found = [p for p in found if _airport_of(p) in want]
     return found
+
+
+def _discover_map(data_dir: str, airports: Optional[Sequence[str]] = None
+                  ) -> Dict[str, str]:
+    """ICAO -> 文件路径。**只看文件名，不读文件** —— 懒加载要靠它先列出机场。"""
+    return {_airport_of(p): p for p in _discover(data_dir, airports)}
 
 
 def _padding(num_runways: int) -> np.ndarray:
@@ -331,56 +341,80 @@ def _pad_and_scale(real: np.ndarray, num_runways: int,
 
 
 class NpyWindowSource:
-    """把一个目录里的 `.npy` 摊平成一串 `Window`。"""
+    """把一个目录里的 `.npy` 摊平成帧序列 —— **按机场惰性载入，不常驻 `Window`**。
 
-    def __init__(self, data_dir: str, split: str = "test",
+    ## 为什么不能像子集那样全部载入
+
+    发布子集每机场只有 700 帧，全部做成 `Window` 常驻没问题。全量数据是
+    4 机场 × 27101 帧（2025-02-20 → 2025-11-30 连续 15 分钟，共 108404 帧），
+    实测把这些帧的 `runway_raw` + `runway_scaled` 全建出来要 **3493 MB**。
+
+    所以本类只保留两样东西：
+
+    * **懒载入的原始数组**（`np.load` 出来的 blob 本身，最大机场实测 459 MB，
+      离开该机场时整个丢弃）；
+    * **一份轻量索引**（每帧的 (part, row) 与时间戳，27101 帧约 2 MB）。
+
+    `Window` 按需重建（实测 ~0.3 ms/帧），不常驻。
+
+    ## `split="all"`
+
+    三份 split（train/val/test）各自是连续时间段，且首尾相接。`split="all"`
+    把三份按时序合并成**一条连续时间轴**，用于"选一个开始时间往后看一段"。
+    各帧属于哪个 split 由 `split_at()` 给出 —— 界面要标出来，因为
+    train/val/test 的用途与评价口径不同，混在一起看必须能分辨。
+    """
+
+    def __init__(self, data_dir: str, split: str = "all",
                  airports: Optional[Sequence[str]] = None,
                  bounds: Optional[ChannelMinMax] = None,
                  limit_per_airport: int = 0):
-        if split not in SPLITS:
-            raise ValueError(f"split 必须是 {SPLITS} 之一，收到 {split!r}")
+        if split not in SPLIT_CHOICES:
+            raise ValueError(f"split 必须是 {SPLIT_CHOICES} 之一，收到 {split!r}")
         enable_numpy2_pickle_compat()
         self.data_dir = data_dir
         self.split = split
         self.bounds = bounds
         self.limit_per_airport = int(limit_per_airport or 0)
+        self.window_size = WINDOW_STEPS
 
-        self._windows: Dict[str, List[Window]] = {}
-        self._by_airport: Dict[str, int] = {}
-        self._labels_present: set = set()
-        self._risk_counts: Dict[str, int] = {}
-        self._exo_scaler: Dict[str, ExoScaler] = {}
+        #: ICAO -> 文件路径。**只看文件名**，所以 `airports()` 不需要读任何数据。
+        self._paths = _discover_map(data_dir, airports)
+        #: ICAO -> 已载入的数组与索引。按机场增删，峰值只与**单个机场**有关。
+        #: 判级分布/天气码这些统计量挂在各机场自己身上（`_AirportData`），
+        #: 不在这里再存一份 —— 两份状态迟早会不一致。
+        self._loaded: Dict[str, _AirportData] = {}
         #: 数据自带的 21 类天气词表（id -> METAR 缩写），供界面把「天气码 16」翻成
         #: 「轻雾」。**必须来自数据本身**，不能在代码里另写一份，否则数据换了界面还说旧话。
         self.weather_vocab: Dict[int, str] = self._load_weather_vocab(data_dir)
 
-        gidx = 0
-        for path in _discover(data_dir, airports):
-            icao = _airport_of(path)
-            blob = np.load(path, allow_pickle=True).item()
-            if f"{split}_runway" not in blob:
-                continue
-            scaler = ExoScaler(blob.get("exo_scaler") or {})
-            self._exo_scaler[icao] = scaler
-            num_rw = int(blob.get("num_runways") or blob[f"{split}_runway"].shape[1])
-            runway = blob[f"{split}_runway"]
-            labels = blob[f"{split}_weather_label"]
-            stamps = blob[f"{split}_timestamps"]
-            exo_cont = blob[f"{split}_exo_continuous"]
-            exo_cat = blob[f"{split}_exo_categorical"]
-            headings = headings_for_icao(icao, num_rw)
+    # ---- 惰性载入 / 释放
 
-            # ⚠ 发布子集**未按时间排序**（实测相邻差中位为负），必须排序
-            order = np.argsort(stamps)
-            rows: List[Window] = []
-            for n in order[: self.limit_per_airport or None]:
-                rows.append(self._make_window(
-                    gidx, icao, num_rw, runway[n], labels[n], stamps[n],
-                    exo_cont[n], exo_cat, n, headings,
-                ))
-                gidx += 1
-            self._windows[icao] = rows
-            self._by_airport[icao] = len(rows)
+    def _split_names(self) -> List[str]:
+        return list(SPLITS) if self.split == "all" else [self.split]
+
+    def load(self, icao: str) -> "_AirportData":
+        """载入（或复用）某机场的数组与索引。**整个模块只有这里读文件。**"""
+        hit = self._loaded.get(icao)
+        if hit is not None:
+            return hit
+        path = self._paths.get(icao)
+        if path is None:
+            raise FileNotFoundError(
+                f"没有机场 {icao} 的数据文件（可用：{self.airports() or '无'}）")
+        blob = np.load(path, allow_pickle=True).item()
+        data = _AirportData(icao, blob, self._split_names(), self.limit_per_airport,
+                            self.bounds)
+        self._loaded[icao] = data
+        return data
+
+    def release(self, icao: str) -> None:
+        """丢掉某机场的数组。多机场切换时用，把内存峰值压在单个机场上。"""
+        self._loaded.pop(icao, None)
+
+    def release_all_but(self, keep: Optional[str] = None) -> None:
+        for k in [k for k in self._loaded if k != keep]:
+            del self._loaded[k]
 
     @staticmethod
     def _load_weather_vocab(data_dir: str) -> Dict[int, str]:
@@ -394,78 +428,219 @@ class NpyWindowSource:
         except Exception:
             return {}
 
-    def _make_window(self, gidx, icao, num_rw, runway_n, label_n, stamp_n,
-                     exo_cont_n, exo_cat, row, headings) -> Window:
-        raw, scaled = _pad_and_scale(runway_n, num_rw, self.bounds)
-        mask = _padding(num_rw)
-        ec = {k: int(exo_cat[k][row]) for k in EXO_CATEGORICAL_NAMES if k in exo_cat}
-        econt = {n: float(exo_cont_n[i]) for i, n in enumerate(EXO_CONTINUOUS_NAMES)}
-        phys = {n: self._exo_scaler[icao].physical(n, econt.get(n))
-                for n in MODEL_EXO_CONTINUOUS}
+    @staticmethod
+    def _build_window(data: "_AirportData", pos: int) -> Window:
+        """按索引重建第 `pos` 帧的 `Window`（不缓存）。
+
+        `index` 就取机场内位置 `pos` —— 界面用 `index` 寻址，两者一致可以免掉
+        全表反查。旧实现里 `index` 是跨机场的全局序号、与位置不同，`snapshot()`
+        每帧都要线性扫一遍 refs 才能把序号换回位置。
+        """
+        part_i, row = data.order_at(pos)
+        part = data.parts[part_i]
+        raw, scaled = _pad_and_scale(part.runway[row], data.num_runways, data.bounds)
+        mask = _padding(data.num_runways)
+        ec = {k: int(part.exo_cat[k][row]) for k in EXO_CATEGORICAL_NAMES
+              if k in part.exo_cat}
+        econt = {n: float(part.exo_cont[row][i])
+                 for i, n in enumerate(EXO_CONTINUOUS_NAMES)}
+        phys = {n: data.scaler.physical(n, econt.get(n)) for n in MODEL_EXO_CONTINUOUS}
         w = Window(
-            index=gidx, icao=icao, timestamp=np.datetime64(stamp_n), num_runways=num_rw,
-            node_mask=mask, runway_raw=raw, runway_scaled=scaled,
+            index=pos, icao=data.icao, timestamp=np.datetime64(data.stamps[pos]),
+            num_runways=data.num_runways, node_mask=mask,
+            runway_raw=raw, runway_scaled=scaled,
             exo_categorical=ec, exo_continuous=econt, exo_continuous_physical=phys,
-            weather_label=int(label_n), headings=headings,
+            weather_label=int(part.labels[row]), headings=data.headings,
         )
-        issues = _validate_window(raw, num_rw, phys)
+        issues = _validate_window(raw, data.num_runways, phys)
         w.data_quality = {"ok": not issues, "issues": issues}
         if issues:
             # 不判级。NaN 与任何阈值的比较都是 False，硬算会把坏数据判成"正常" ——
             # 那是最坏的结果：界面显示绿灯，而数据是坏的。
             w.risk_level = -1
             w.risk_reasons = ["输入体检未通过，未判级"] + issues
-            self._risk_counts["数据异常"] = self._risk_counts.get("数据异常", 0) + 1
         else:
             w.risk_level, w.risk_reasons = rule_level(w.physical_state())
-            name = ("正常", "受限", "危险")[w.risk_level]
-            self._risk_counts[name] = self._risk_counts.get(name, 0) + 1
-        self._labels_present.add(int(label_n))
         return w
+
+    def window(self, icao: str, pos: int) -> Window:
+        """第 `pos` 帧（机场内时序位置）。越界抛 IndexError。"""
+        data = self.load(icao)
+        if not (0 <= pos < data.count):
+            raise IndexError(f"{icao} 帧位置越界：{pos}（共 {data.count} 帧）")
+        return self._build_window(data, pos)
+
+    def iter_windows(self, icao: str, lo: int = 0, hi: Optional[int] = None):
+        """按时序逐帧 **构建后即弃** —— 上层只留它需要的元信息。
+
+        全量 27101 帧不会同时存在于内存（那要 3.4 GB），这里一帧一帧地给。
+        首次（也是唯一一次）全量遍历时顺带累计判级分布与出现过的天气码。
+        """
+        data = self.load(icao)
+        end = data.count if hi is None else min(int(hi), data.count)
+        start = max(0, int(lo))
+        #: 只有"整份都走一遍"才算数完了 —— 半趟（lo>0）不许把 counted 置真，
+        #: 否则后面真正的全量遍历会只统计到前半段。
+        counting = (not data.counted) and start == 0 and end >= data.count
+        for pos in range(start, end):
+            w = self._build_window(data, pos)
+            if counting:
+                name = ("正常", "受限", "危险")[w.risk_level] if w.ok else "数据异常"
+                if not w.ok:
+                    data.flagged += 1
+                data.risk_counts[name] = data.risk_counts.get(name, 0) + 1
+                data.labels_present.add(int(w.weather_label))
+            yield w
+        if counting:
+            data.counted = True
+
+    def count(self, icao: str) -> int:
+        return self.load(icao).count
+
+    def time_span(self, icao: str) -> tuple:
+        """(首帧时间戳, 末帧时间戳)。"""
+        data = self.load(icao)
+        return data.stamps[0], data.stamps[-1]
+
+    def split_at(self, icao: str, pos: int) -> str:
+        """第 `pos` 帧属于哪一份 split（train / val / test）。"""
+        return self.load(icao).split_at(pos)
+
+    def position_of(self, icao: str, when, side: str = "left") -> int:
+        """时间戳 `when` 对应的帧位置（"从某时刻往后看"用）。
+
+        `side="left"` 给**第一个 ≥ when** 的帧，`side="right"` 给第一个 > when 的帧
+        （用来算一个时间段的右端点）。落在数据集之前给 0，之后给 `count`。
+        """
+        data = self.load(icao)
+        return int(np.searchsorted(data.stamps, np.datetime64(when), side=side))
 
     # ---- 查询
 
-    def __iter__(self) -> Iterator[Window]:
-        for rows in self._windows.values():
-            yield from rows
-
     def airports(self) -> List[str]:
-        return sorted(self._windows.keys())
+        """**只读文件名** —— 列机场不需要载入任何数据。"""
+        return sorted(self._paths)
 
-    def windows(self, icao: str) -> List[Window]:
-        return self._windows.get(icao, [])
+    def loaded_airports(self) -> List[str]:
+        return sorted(self._loaded)
 
     def describe(self) -> Dict[str, Any]:
-        flagged = sum(1 for rows in self._windows.values() for w in rows if not w.ok)
+        """元信息。窗口数与判级分布**只统计已载入的机场**。
+
+        判级要逐帧算，不可能为了一个统计数字把 4 个机场全载入一遍
+        （实测 3493 MB），所以这里如实说明统计的是哪一部分。
+        """
+        by_airport = {a: self._loaded[a].count for a in self._loaded}
+        counts: Dict[str, int] = {}
+        for a in self._loaded:
+            for k, v in self._loaded[a].risk_counts.items():
+                counts[k] = counts.get(k, 0) + v
         return {
             "data_dir": self.data_dir,
             "split": self.split,
-            "num_windows": sum(len(v) for v in self._windows.values()),
-            "by_airport": dict(self._by_airport),
+            "num_windows": sum(by_airport.values()),
+            "by_airport": by_airport,
+            "airports": self.airports(),
+            "loaded_airports": self.loaded_airports(),
+            "loading": "按机场惰性载入（全量 108404 帧不常驻内存）",
             "N_max": N_MAX,
             "window_size": WINDOW_STEPS,
             "step_min": 15,
-            "weather_labels_present": sorted(self._labels_present),
-            "risk_distribution": {"counts": dict(self._risk_counts)},
+            "weather_labels_present": sorted(
+                {lab for a in self._loaded for lab in self._loaded[a].labels_present}),
+            "risk_distribution": {"counts": counts,
+                                  "scope": f"已载入的 {len(self._loaded)} 个机场"},
             "data_quality": {
-                "flagged_windows": int(flagged),
+                "flagged_windows": int(sum(self._loaded[a].flagged for a in self._loaded)),
                 "note": "输入体检未通过的窗口数（形状/非有限值/越界）。已发布数据实测为 0。",
             },
-            "exo_scaler": {k: v.to_dict() for k, v in self._exo_scaler.items()},
+            "exo_scaler": {a: self._loaded[a].scaler.to_dict() for a in self._loaded},
         }
 
     def observations_for(self, icao: str, pos: int) -> List[Obs]:
-        """重建某一帧的逐时刻观测序列，供实时流攒帧。
+        """某一帧自身的 96 步观测，供实时流攒帧。
 
-        相邻帧若正好 15 分钟相邻，则本窗口前 k 步取**前一帧的真实后段**
-        （发布数据实测窗口重叠 95/96 步，重叠部分是同一批真实观测）；
-        否则只用本窗口自身的 96 步。两条路径都是真实观测，不插值、不编造。
+        相邻帧的重叠合并由上层（`DashboardState.observations_for`）做 ——
+        它还能拿到前一帧，这里只负责本窗口。
         """
-        rows = self._windows.get(icao) or []
-        if not (0 <= pos < len(rows)):
-            raise IndexError(f"帧位置越界：{pos}")
-        w = rows[pos]
-        return observations_from_window(w)
+        return observations_from_window(self.window(icao, pos))
+
+
+class _Part:
+    """一份 split 的数组 —— 全部是 `blob` 里的视图，**不复制**。"""
+
+    __slots__ = ("name", "runway", "labels", "stamps", "exo_cont", "exo_cat", "n")
+
+    def __init__(self, name: str, runway, labels, stamps, exo_cont, exo_cat):
+        self.name = name
+        self.runway = runway
+        self.labels = labels
+        self.stamps = np.asarray(stamps)
+        self.exo_cont = exo_cont
+        self.exo_cat = exo_cat
+        self.n = int(len(self.stamps))
+
+
+class _AirportData:
+    """一个机场载入后的数组 + 时序索引。`Window` **不常驻**，按需重建。
+
+    `order` 存成两个小数组而不是 27101 个 Python 元组：`part_of[pos]` /
+    `row_of[pos]` 直接给出第 `pos` 帧来自哪份 split 的哪一行。
+    实测索引本身约 2 MB，而同样帧数的 `Window` 数组要 611~873 MB。
+    """
+
+    __slots__ = ("icao", "blob", "num_runways", "headings", "scaler", "parts",
+                 "stamps", "part_of", "row_of", "count", "window_size", "bounds",
+                 "counted", "flagged", "risk_counts", "labels_present")
+
+    def __init__(self, icao: str, blob: dict, splits: Sequence[str], limit: int,
+                 bounds: Optional[ChannelMinMax] = None):
+        self.icao = icao
+        self.blob = blob
+        self.bounds = bounds
+        parts: List[_Part] = []
+        for s in splits:
+            if f"{s}_runway" not in blob:
+                continue
+            parts.append(_Part(s, blob[f"{s}_runway"], blob[f"{s}_weather_label"],
+                               blob[f"{s}_timestamps"], blob[f"{s}_exo_continuous"],
+                               blob[f"{s}_exo_categorical"]))
+        if not parts:
+            raise ValueError(f"{icao} 里没有 {list(splits)} 中任何一份 split 的数据")
+        self.parts = parts
+        self.num_runways = int(blob.get("num_runways") or parts[0].runway.shape[1])
+        self.headings = headings_for_icao(icao, self.num_runways)
+        self.scaler = ExoScaler(blob.get("exo_scaler") or {})
+        self.window_size = int(blob.get("window_size") or WINDOW_STEPS)
+
+        n_all = sum(p.n for p in parts)
+        stamps = np.empty(n_all, dtype="datetime64[ns]")
+        part_of = np.empty(n_all, dtype=np.int16)
+        row_of = np.empty(n_all, dtype=np.int32)
+        at = 0
+        for i, p in enumerate(parts):
+            stamps[at:at + p.n] = p.stamps
+            part_of[at:at + p.n] = i
+            row_of[at:at + p.n] = np.arange(p.n)
+            at += p.n
+        # 各 split 内部本已按时序、且首尾相接；仍统一排一次序，不假设文件有序
+        order = np.argsort(stamps, kind="stable")
+        if limit:
+            order = order[:limit]
+        self.stamps = stamps[order]
+        self.part_of = part_of[order]
+        self.row_of = row_of[order]
+        self.count = int(len(self.stamps))
+        self.counted = False
+        self.flagged = 0
+        self.risk_counts: Dict[str, int] = {}
+        self.labels_present: set = set()
+
+    def order_at(self, pos: int) -> tuple:
+        return int(self.part_of[pos]), int(self.row_of[pos])
+
+    def split_at(self, pos: int) -> str:
+        return self.parts[int(self.part_of[pos])].name
 
 
 def observations_from_window(w: Window) -> List[Obs]:
@@ -525,7 +700,7 @@ class LiveStreamSource:
         self.source = source
         self.num_runways = int(num_runways)
         self.icao = icao.upper()
-        self.seq_len = int(next(iter(source)).window_size) if source.airports() else 96
+        self.seq_len = int(source.window_size)
         self._buf: List[Obs] = []
         self.total_received = 0
         self.headings = headings_for_icao(self.icao, self.num_runways)
@@ -560,7 +735,7 @@ class LiveStreamSource:
 
 
 __all__ = [
-    "SPLITS", "RUNWAY_FEATURES", "PHYSICAL_CHANNELS", "CYCLICAL_CHANNELS",
+    "SPLITS", "SPLIT_CHOICES", "RUNWAY_FEATURES", "PHYSICAL_CHANNELS", "CYCLICAL_CHANNELS",
     "WIND_CHANNELS", "EXO_CONTINUOUS_NAMES", "EXO_CATEGORICAL_NAMES",
     "MODEL_EXO_CATEGORICAL", "MODEL_EXO_CONTINUOUS", "GOOD_WEATHER_ID", "N_MAX",
     "enable_numpy2_pickle_compat", "ChannelMinMax", "ExoScaler", "Obs", "Window",

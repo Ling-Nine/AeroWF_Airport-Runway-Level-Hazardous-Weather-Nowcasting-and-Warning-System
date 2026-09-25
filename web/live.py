@@ -2,19 +2,14 @@
 
 ## 为什么这样做
 
-已发布子集**没有连续 15 分钟序列**（实测：test 每个机场仅 1 个 15 分钟间隔，
-最长连续段 = 2 帧）。所以"实时"演示不能用"每 15 分钟来一条"的假节奏，
-那等于编造采样密度。
-
-本模块的做法：
-
-1. **观测是真的** —— 从已发布的 npy 窗口里取出真实观测步，逐个 push 进
-   `LiveStreamSource` 的环形缓冲，凑满 96 步才产一个 `Window`；
-2. **节奏是压缩的** —— 每帧一次 tick（默认 1 秒），帧间真实间隔（常为 7~8 小时）
-   原样显示在界面上，并明写"历史回放 · 调度压缩"；
-3. **窗口是真的在滑** —— 相邻帧若正好 15 分钟相邻，`observations_for()` 会用
-   真实重叠观测推进缓冲，此时窗口逐步前移；跨度大时缓冲重置，窗口跳变。
-   两种情况都是数据本身的真实行为，界面会如实标出。
+1. **观测是真的** —— 从数据集里取出真实观测步，逐个 push 进 `LiveStreamSource`
+   的环形缓冲，凑满 96 步才产一个 `Window`。不插值、不编造。
+2. **节奏可控** —— 全量数据是**连续 15 分钟序列**，所以 `--live-rate 900` 就是
+   1:1 的真实节奏（15 分钟一条观测）；默认用压缩节奏（30 秒/帧）便于演示，
+   压缩倍率原样标在界面上。
+3. **窗口是真的在滑** —— 相邻帧正好 15 分钟相邻时，`observations_for()` 用真实
+   重叠观测推进缓冲（数据实测窗口重叠 95/96 步），环形缓冲每 tick 整体前移一格。
+   遇到采样间断则重置缓冲、窗口跳变；两种情况都是数据自身的真实行为，界面照实标注。
 
 ## 线程模型
 
@@ -145,7 +140,7 @@ class LiveFeed:
                 "ticks": self._ticks,
                 "pos": self._pos,
                 "initial_pos": self._initial_pos,
-                "total_frames": len(self.state.frames(self.icao)) if self.icao else 0,
+                "total_frames": len(self.state.frame_refs(self.icao)) if self.icao else 0,
                 "subscribers": len(self._subs),
                 # SSE 队列满时丢的是**最旧帧**。丢了多少必须可见 —— 否则慢客户端
                 # 会以为自己看到的是全部。此前 dropped 只自增、从不外传。
@@ -274,7 +269,8 @@ class LiveFeed:
     def _tick(self) -> bool:
         """推进一帧。返回 False 表示流已结束。"""
         with self._lock:
-            refs = self.state.frames(self.icao)
+            # 用轻量索引，不要 `state.frames()` —— 后者每 tick 会把几十万字段转 dict
+            refs = self.state.frame_refs(self.icao)
             if not refs:
                 self._state = "error"
                 self._error = f"机场 {self.icao} 没有帧"

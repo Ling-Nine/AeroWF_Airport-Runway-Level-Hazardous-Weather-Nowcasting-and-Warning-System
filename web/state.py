@@ -26,8 +26,9 @@ import json
 import math
 import os
 import time
+from collections import deque
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any, Deque, Dict, List, Optional
 
 import numpy as np
 
@@ -53,6 +54,10 @@ LEVEL_ICON: Dict[int, str] = {
 
 #: 采样间隔超过这个分钟数，视为"数据不连续"，时间轴画斜纹
 GAP_THRESHOLD_MIN = 30
+
+#: 时间轴默认展示多长一段（分钟）。7 天 = 672 帧 —— 一屏看得清逐帧风险，
+#: 又长到能装下一次完整的天气过程。跨度可在界面上切换。
+DEFAULT_SPAN_MIN = 7 * 24 * 60
 
 #: 权重默认位置
 DEFAULT_WEIGHTS = os.path.join("model", "airfm", "weights")
@@ -80,7 +85,11 @@ def _f(v: Any, nd: int = 3) -> Optional[float]:
 
 @dataclass
 class FrameRef:
-    """一帧的元信息 —— 时间轴一次性拿全部，避免逐帧请求。"""
+    """一帧的元信息 —— 时间轴一次性拿全部，避免逐帧请求。
+
+    **这是轻量对象**：全量数据每机场 27101 帧，索引必须小到能常驻
+    （实测约 2 MB/机场），而同一批帧的 `Window` 数组要 611~873 MB。
+    """
 
     index: int
     timestamp: str
@@ -93,7 +102,12 @@ class FrameRef:
     visibility_mi: Optional[float] = None
     cloud_height_ft: Optional[float] = None
     weather_code_id: Optional[int] = None
-    #: 模型口径的二值标记（预热后补）
+    #: 该帧落在 train / val / test 哪一份。`split="all"` 把三份并成一条时间轴，
+    #: 界面必须能分辨 —— 三份的用途与评价口径不同，混着看容易得出错误结论。
+    split: str = ""
+    #: 输入体检是否通过。不通过时**未判级**（rule_level == -1）。
+    data_ok: bool = True
+    #: 模型口径的二值标记（按需推理到该帧时补）
     model_adverse: Optional[bool] = None
 
     def to_dict(self) -> Dict[str, Any]:
@@ -110,6 +124,8 @@ class FrameRef:
             "visibility_mi": self.visibility_mi,
             "cloud_height_ft": self.cloud_height_ft,
             "weather_code_id": self.weather_code_id,
+            "split": self.split,
+            "data_ok": bool(self.data_ok),
             "model_adverse": self.model_adverse,
         }
 
@@ -117,7 +133,13 @@ class FrameRef:
 class DashboardState:
     """看板的全部状态。"""
 
-    def __init__(self, data_dir: str, split: str = "test",
+    #: 预测记忆化的上限（帧）。一帧 `Prediction` 很小，但用户可以把 27101 帧拉一遍，
+    #: 所以给它一个上界，按 FIFO 淘汰。
+    PRED_CACHE = 8192
+    #: `/api/latency` 的抽样帧数（batch=16 的摊薄口径）
+    LATENCY_SAMPLE = 160
+
+    def __init__(self, data_dir: str, split: str = "all",
                  airports: Optional[List[str]] = None,
                  checkpoint: str = "", forecast_checkpoint: str = "",
                  bounds_path: str = "", device: str = "auto",
@@ -137,6 +159,8 @@ class DashboardState:
             f"未找到 {self.bounds_path} —— 预报输出无法反算成物理单位，服务不可用。"
         )
 
+        #: 数据源**按机场惰性载入**：全量 108404 帧的 `Window` 数组要 3493 MB，
+        #: 不可能全常驻。列表机场只读文件名，判级索引在 `ensure_index()` 里按需建。
         self.source = NpyWindowSource(data_dir, split=split, airports=airports,
                                      bounds=bounds, limit_per_airport=self.limit_per_airport)
 
@@ -147,45 +171,49 @@ class DashboardState:
 
         # ---- 惰性预测 ----
         self._predictor: Optional[TorchPredictor] = None
-        self._preds: Dict[str, List[Prediction]] = {}
+        #: icao -> {pos: Prediction}，以及同机场的 FIFO 顺序
+        self._preds: Dict[str, Dict[int, Prediction]] = {}
+        self._pred_order: Dict[str, Deque[int]] = {}
         self._latency: Dict[str, Dict[str, float]] = {}
+        #: icao -> 轻量帧索引（每机场唯一一份）
         self._frames: Dict[str, List[FrameRef]] = {}
-        self._windows: Dict[str, List[Window]] = {}
 
-        self._build_index()
         for icao in (warm_airports or []):
-            if icao in self._windows:
-                self.ensure_preds(icao)
+            self.ensure_index(icao)
 
     # ------------------------------------------------------------------ 索引
 
-    def _build_index(self) -> None:
-        for w in self.source:
-            self._windows.setdefault(w.icao, []).append(w)
+    def ensure_index(self, icao: str) -> None:
+        """建某机场的帧索引。**只留轻量元信息**，`Window` 用完即弃。
 
-        for icao, ws in self._windows.items():
-            ws.sort(key=lambda x: x.timestamp)
-            frames: List[FrameRef] = []
-            prev = None
-            for ordinal, w in enumerate(ws):
-                gap = 0
-                if prev is not None:
-                    gap = int(round(float((w.timestamp - prev) / np.timedelta64(1, "m"))))
-                frames.append(FrameRef(
-                    index=ordinal,
-                    timestamp=str(w.timestamp)[:16],
-                    rule_level=w.risk_level,
-                    risk_reasons=list(w.risk_reasons),
-                    num_runways=w.num_runways,
-                    gap_min=gap,
-                    contiguous=(gap <= GAP_THRESHOLD_MIN) if prev is not None else True,
-                    danger_bookmark=bool(w.risk_level == RISK_DANGER),
-                    visibility_mi=_f(w.exo_continuous_physical.get("visibility"), 2),
-                    cloud_height_ft=_f(w.exo_continuous_physical.get("cloud_height"), 0),
-                    weather_code_id=w.exo_categorical.get("weather_code_id"),
-                ))
-                prev = w.timestamp
-            self._frames[icao] = frames
+        全量数据下这一步是唯一的"全机场遍历"：实测 27101 帧 1.3 s，
+        留下的索引约 2 MB —— 换成常驻 `Window` 则要 611~873 MB。
+        """
+        if icao in self._frames:
+            return
+        frames: List[FrameRef] = []
+        prev: Optional[np.datetime64] = None
+        for w in self.source.iter_windows(icao):
+            gap = 0
+            if prev is not None:
+                gap = int(round(float((w.timestamp - prev) / np.timedelta64(1, "m"))))
+            frames.append(FrameRef(
+                index=w.index,
+                timestamp=str(w.timestamp)[:16],
+                rule_level=w.risk_level,
+                risk_reasons=list(w.risk_reasons),
+                num_runways=w.num_runways,
+                gap_min=gap,
+                contiguous=(gap <= GAP_THRESHOLD_MIN) if prev is not None else True,
+                danger_bookmark=bool(w.risk_level == RISK_DANGER),
+                visibility_mi=_f(w.exo_continuous_physical.get("visibility"), 2),
+                cloud_height_ft=_f(w.exo_continuous_physical.get("cloud_height"), 0),
+                weather_code_id=w.exo_categorical.get("weather_code_id"),
+                split=self.source.split_at(icao, w.index),
+                data_ok=bool(w.ok),
+            ))
+            prev = w.timestamp
+        self._frames[icao] = frames
 
     # ------------------------------------------------------------------ 模型
 
@@ -199,51 +227,46 @@ class DashboardState:
             )
         return self._predictor
 
-    def ensure_preds(self, icao: str) -> None:
-        """惰性预热：某机场第一次被访问时，一次性算完它全部帧。"""
-        if icao in self._preds:
-            return
-        ws = self._windows.get(icao) or []
-        if not ws:
-            self._preds[icao] = []
-            return
-        out: List[Prediction] = []
-        for i in range(0, len(ws), 16):
-            out.extend(self.predictor.predict(ws[i: i + 16]))
-        self._preds[icao] = out
+    def pred_at(self, icao: str, pos: int) -> Prediction:
+        """第 `pos` 帧的推理结果，按帧记忆化（FIFO 上限 `PRED_CACHE`）。
 
-        arr = np.array([p.latency_ms for p in out], dtype=float)
-        self._latency[icao] = {
-            "n": int(arr.size),
-            "p50_ms": round(float(np.percentile(arr, 50)), 2),
-            "p95_ms": round(float(np.percentile(arr, 95)), 2),
-            "p99_ms": round(float(np.percentile(arr, 99)), 2),
-            "mean_ms": round(float(arr.mean()), 2),
-            "max_ms": round(float(arr.max()), 2),
-        }
+        旧实现是**一次性预热整个机场**：子集每机场 700 帧无所谓，全量 27101 帧
+        则要 33 s（CUDA 实测），而且常驻一份同样长的 Prediction 列表。界面同一
+        时刻只看一帧，没必要付这个代价 —— 按帧算，谁也不会因为"没预热完"而卡住。
 
-        # 上面那一组是 **batch=16 摊薄**后的值（面板预热与切帧查表的口径）。
-        # 它不是"在线时延"—— 报在线时延必须用 batch=1。这里额外逐帧测少量样本，
-        # 把两个口径都给出，避免把摊薄值当成单帧时延（实测差约 10 倍）。
-        probe = ws[:min(12, len(ws))]
-        online: List[float] = []
-        for i, w in enumerate(probe):
-            started = time.perf_counter()
-            self.predictor.predict([w])
-            if i:                      # 丢掉第一条（首次调用含惰性初始化开销）
-                online.append((time.perf_counter() - started) * 1000.0)
-        if online:
-            a1 = np.asarray(online, dtype=float)
-            self._latency[icao].update({
-                "online_n": int(a1.size),
-                "online_p50_ms": round(float(np.percentile(a1, 50)), 2),
-                "online_p95_ms": round(float(np.percentile(a1, 95)), 2),
-                "online_mean_ms": round(float(a1.mean()), 2),
-            })
-        for fr, p in zip(self._frames[icao], out):
+        副作用是有用的：算到哪一帧，就把该帧的模型口径补进 `FrameRef`，
+        "关注帧"因此在扫过之后自动带上模型意见。
+        """
+        self.ensure_index(icao)
+        cache = self._preds.setdefault(icao, {})
+        hit = cache.get(pos)
+        if hit is not None:
+            return hit
+        p = self.predictor.predict([self.source.window(icao, pos)])[0]
+        cache[pos] = p
+        order = self._pred_order.setdefault(icao, deque())
+        order.append(pos)
+        while len(order) > self.PRED_CACHE:
+            cache.pop(order.popleft(), None)
+        refs = self._frames.get(icao) or []
+        if 0 <= pos < len(refs):
+            fr = refs[pos]
+            fr.model_adverse = bool(p.p_adverse >= 0.5)
             if p.now.level == RISK_DANGER or p.p_adverse >= 0.5:
                 fr.danger_bookmark = True
-            fr.model_adverse = bool(p.p_adverse >= 0.5)
+        return p
+
+    def ensure_preds(self, icao: str, frames: int = 672) -> int:
+        """只预热该机场**头 `frames` 帧**（默认约 7 天），返回预热帧数。
+
+        全量数据下"预热整个机场"已无意义（33 s），这个入口只用来让首屏立刻有结果。
+        """
+        self.ensure_index(icao)
+        n = self.source.count(icao)
+        n = min(int(frames), n) if frames else n
+        for pos in range(n):
+            self.pred_at(icao, pos)
+        return n
 
     # ------------------------------------------------------------------ 元信息
 
@@ -271,6 +294,10 @@ class DashboardState:
             "level_action": {str(k): v for k, v in LEVEL_ACTION.items()},
             "thresholds": self.thresholds.to_dict(),
             "gap_threshold_min": GAP_THRESHOLD_MIN,
+            #: 采样密度的**唯一**说明来源。界面直接用它渲染，不要再在 JS 里另写一份 ——
+            #: 数据从稀疏子集换成全量之后，界面里写死的那句"抽样、间隔中位 7 小时"
+            #: 仍在说旧话，而数据早就是连续 15 分钟序列了。
+            "sampling": self._sampling_caveat(),
             "bench": self._bench(),
             "runways": {icao: self._designators(icao) for icao in self.airports()},
             "caveats": [
@@ -292,6 +319,11 @@ class DashboardState:
                 "分类口径的**置信区间比 n 显示的窄得多**：发布数据的相邻窗口重叠 **95/96 步**"
                 "（实测 `r[1][:-1] == r[0][1:]` 逐元素完全相等），target 只差 15 分钟，"
                 "故**有效独立样本 ≈ n/96**。配对类的技巧比较不受影响，但 n 不能当独立样本去算置信区间。",
+                "**风速通道存在上限截断**：全量数据实测 ZSPD/ZSSS 的风速峰值大量恰好等于 "
+                "**35.0 m/s**、ZBAA/ZBAD 恰好等于 **30.0 m/s**（2025 年窗口内 77%~98% 的"
+                "窗口达到该值），分布在上限处**截断而非连续**，应为 AWOS 量程上限。"
+                "故「风速 35.0 m/s」这类越限原因读作**合规上限值**，不是被截断前的真实风速；"
+                "气压与能见度通道无此现象，可用于判断天气过程的真实强度。",
                 self._sampling_caveat(),
             ],
         }
@@ -312,21 +344,23 @@ class DashboardState:
             return None
 
     def _sampling_caveat(self) -> str:
-        gaps = sorted(r.gap_min for frames in self._frames.values()
-                      for r in frames if r.gap_min > 0)
+        loaded = [a for a in self.source.loaded_airports() if a in self._frames]
+        if not loaded:
+            return ("尚未载入任何机场，采样密度未知 —— 选中机场后这里会给出实测间隔。"
+                    "全量 Aero-Task 是 15 分钟连续滑窗（2025-02-20 17:00 → "
+                    "2025-11-30 00:00 UTC，27101 帧/机场）。")
+        gaps = sorted(r.gap_min for a in loaded for r in self._frames[a] if r.gap_min > 0)
         if not gaps:
             return "每个机场只有一个采样点，无法判断采样密度。"
         median = gaps[len(gaps) // 2]
         if median <= GAP_THRESHOLD_MIN:
-            return f"相邻窗口间隔中位数 {median} 分钟，是连续滑窗。"
+            return (f"相邻窗口间隔中位数 {median} 分钟，是连续滑窗"
+                    f"（已判定 {len(loaded)} 个机场：{', '.join(loaded)}）。")
         return (f"相邻窗口间隔中位数 {median} 分钟（约 {median / 60:.1f} 小时）—— "
                 f"这是**抽样子集**，不是连续 15 分钟序列；时间轴按实际采样点绘制。")
 
     def _designators(self, icao: str) -> List[Dict[str, Any]]:
-        ws = self._windows.get(icao) or []
-        if not ws:
-            return []
-        num = ws[0].num_runways
+        num = self.source.load(icao).num_runways
         hs = headings_for_icao(icao, num)
         if hs is None:
             return [{"index": k, "designator": f"#{k}", "heading_true_deg": None,
@@ -337,17 +371,80 @@ class DashboardState:
 
     # ------------------------------------------------------------------ 帧
 
-    def frames(self, icao: str) -> List[Dict[str, Any]]:
-        return [f.to_dict() for f in self._frames.get(icao, [])]
-
     def frame_refs(self, icao: str) -> List[FrameRef]:
+        """轻量帧索引（按需建）。
+
+        实时流的推进逻辑必须用它，不要用 `frames()` —— 后者会把每帧转成 dict，
+        27101 帧下每个 tick 做一遍纯属浪费。
+        """
+        self.ensure_index(icao)
         return self._frames.get(icao, [])
 
+    def frames(self, icao: str, start: Optional[str] = None,
+               span_min: int = DEFAULT_SPAN_MIN) -> Dict[str, Any]:
+        """时间轴要的那一段：从 `start` 起 `span_min` 分钟内的帧。
+
+        全量数据每机场 27101 帧，**不能整份发给浏览器**（约 7 MB JSON，而且时间轴
+        也画不出来）。这里按时间段切一片，并带上绝对位置 `pos_start` ——
+        回放与实时都用绝对帧号寻址。
+        """
+        refs = self.frame_refs(icao)
+        total = len(refs)
+        first_ts, last_ts = self.source.time_span(icao) if total else (None, None)
+        if not total:
+            return {"icao": icao, "frames": [], "total": 0, "pos_start": 0, "pos_end": 0,
+                    "span_min": 0, "dataset": None}
+        pos0 = 0
+        if start:
+            pos0 = max(0, min(self.source.position_of(icao, start), total - 1))
+        pos1 = total
+        if span_min and span_min > 0:
+            end_ts = np.datetime64(refs[pos0].timestamp) + np.timedelta64(int(span_min), "m")
+            pos1 = max(pos0 + 1,
+                       min(self.source.position_of(icao, end_ts, side="right"), total))
+        return {
+            "icao": icao,
+            "pos_start": pos0,
+            "pos_end": pos1,
+            "total": total,
+            "span_min": int(span_min or 0),
+            "dataset": {"first": str(first_ts)[:16], "last": str(last_ts)[:16],
+                        "total": total, "step_min": 15},
+            "frames": [refs[i].to_dict() for i in range(pos0, pos1)],
+        }
+
+    def range_info(self, icao: str) -> Dict[str, Any]:
+        """数据集的时间跨度、帧数，以及各 split 的边界（会触发该机场的载入与索引）。
+
+        界面要靠 `first`/`last` 给时间选择器定上下界。**必须单独给一个入口** ——
+        实时模式下前端不请求 `/api/frames`，拿不到这个跨度就没法初始化选择器。
+        """
+        refs = self.frame_refs(icao)
+        if not refs:
+            return {"icao": icao, "total": 0, "first": "", "last": "",
+                    "step_min": 15, "default_span_min": DEFAULT_SPAN_MIN,
+                    "split_ranges": []}
+        first, last = self.source.time_span(icao)
+        ranges: List[Dict[str, Any]] = []
+        for i, r in enumerate(refs):
+            if ranges and ranges[-1]["split"] == r.split:
+                ranges[-1]["last"] = r.timestamp
+                ranges[-1]["frames"] += 1
+            else:
+                ranges.append({"split": r.split, "first": r.timestamp,
+                               "last": r.timestamp, "pos_start": i, "frames": 1})
+        return {
+            "icao": icao, "total": len(refs),
+            "first": str(first)[:16], "last": str(last)[:16],
+            "step_min": 15, "default_span_min": DEFAULT_SPAN_MIN,
+            "split_ranges": ranges,
+            #: 采样密度说明放在这里而不是只放 /api/meta：meta 在启动时就取了，
+            #: 那时一个机场都没载入，只能说"未知"；抽屉会一直显示那句占位话。
+            "sampling": self._sampling_caveat(),
+        }
+
     def window_at(self, icao: str, pos: int) -> Window:
-        ws = self._windows.get(icao)
-        if not ws or not (0 <= pos < len(ws)):
-            raise IndexError(f"{icao} 没有第 {pos} 个窗口（共 {len(ws or [])} 个）")
-        return ws[pos]
+        return self.source.window(icao, pos)
 
     def find_runs(self, icao: str, min_len: int = 2) -> List[Dict[str, Any]]:
         """找出采样最密的连续帧区段（实时演示优先用这些段，只有相邻帧才真的在滑动）。"""
@@ -383,14 +480,16 @@ class DashboardState:
         相邻帧若正好 15 分钟相邻，本窗口前 k 步取**前一帧的真实后段**（发布数据实测
         窗口重叠 95/96 步，重叠部分是同一批真实观测）；否则只用本窗口自身 96 步。
         两条路径都是真实观测，不插值、不编造。
+
+        全量数据下这里每调用一次就重建 1~2 个 `Window`（实测 0.05 ms/帧），
+        换来的是不必把 27101 帧常驻 —— 这笔交易在实时模式下每 tick 只付一次。
         """
         from model.adapter import observations_from_window
 
-        ws = self._windows.get(icao) or []
-        refs = self._frames.get(icao) or []
-        if not (0 <= pos < len(ws)):
+        refs = self.frame_refs(icao)
+        if not (0 <= pos < len(refs)):
             raise IndexError(f"帧位置越界：{pos}")
-        w = ws[pos]
+        w = self.source.window(icao, pos)
         T = w.window_size
         own = observations_from_window(w)
         if pos == 0 or not refs[pos].contiguous:
@@ -400,7 +499,7 @@ class DashboardState:
         k = max(0, min(int(round(gap / 15)), T - 1))
         if k == 0:
             return own
-        prev = ws[pos - 1]
+        prev = self.source.window(icao, pos - 1)
         head = prev.runway_raw[:, -k:, :]                       # 前一帧最后 k 步（真实）
         merged = np.concatenate([head, w.runway_raw], axis=1)[:, -T:, :]
         template = own[-1]
@@ -418,10 +517,51 @@ class DashboardState:
         return out
 
     def latency(self, icao: str) -> Dict[str, Any]:
-        self.ensure_preds(icao)
+        """时延统计。**抽样**，不再扫全机场。
+
+        全量数据下扫一遍要 33 s（CUDA 实测），而这段代码只是给面板读一个数字，
+        不值得。抽样的样本量在 `stats.n` 里如实报出，和总帧数 `stats.sample_of` 并列。
+        """
+        self.ensure_index(icao)
+        stats = self._latency.get(icao)
+        if stats is None:
+            total = self.source.count(icao)
+            take = min(self.LATENCY_SAMPLE, total)
+            out: List[Prediction] = []
+            for i in range(0, take, 16):
+                batch = [self.source.window(icao, p) for p in range(i, min(i + 16, take))]
+                out.extend(self.predictor.predict(batch))
+            arr = np.array([p.latency_ms for p in out], dtype=float)
+            stats = {
+                "n": int(arr.size),
+                "sample_of": int(total),
+                "p50_ms": round(float(np.percentile(arr, 50)), 2),
+                "p95_ms": round(float(np.percentile(arr, 95)), 2),
+                "p99_ms": round(float(np.percentile(arr, 99)), 2),
+                "mean_ms": round(float(arr.mean()), 2),
+                "max_ms": round(float(arr.max()), 2),
+            }
+            # 上面那一组是 **batch=16 摊薄**后的值（面板口径）。它不是"在线时延" ——
+            # 报在线时延必须用 batch=1。这里额外逐帧测少量样本，把两个口径都给出，
+            # 避免把摊薄值当成单帧时延（实测差约 10 倍）。
+            online: List[float] = []
+            for i in range(min(12, take)):
+                started = time.perf_counter()
+                self.predictor.predict([self.source.window(icao, i)])
+                if i:                  # 丢掉第一条（首次调用含惰性初始化开销）
+                    online.append((time.perf_counter() - started) * 1000.0)
+            if online:
+                a1 = np.asarray(online, dtype=float)
+                stats.update({
+                    "online_n": int(a1.size),
+                    "online_p50_ms": round(float(np.percentile(a1, 50)), 2),
+                    "online_p95_ms": round(float(np.percentile(a1, 95)), 2),
+                    "online_mean_ms": round(float(a1.mean()), 2),
+                })
+            self._latency[icao] = stats
         return {
             "airport": icao,
-            "stats": self._latency.get(icao, {}),
+            "stats": stats,
             "backend": self.predictor.describe(),
             "batch_size": 16,
         }
@@ -429,19 +569,25 @@ class DashboardState:
     # ------------------------------------------------------------------ 快照
 
     def snapshot(self, icao: str, i: int) -> Dict[str, Any]:
-        ws = self._windows.get(icao) or []
-        refs = self._frames.get(icao) or []
-        if not ws:
+        """第 `i` 帧的完整快照。`i` 是**机场内绝对位置**。"""
+        refs = self.frame_refs(icao)
+        if not refs:
             raise KeyError(f"没有机场 {icao} 的数据")
-        pos = next((k for k, r in enumerate(refs) if r.index == i), None)
-        if pos is None:
-            raise KeyError(f"{icao} 没有序号 {i} 的帧")
-        self.ensure_preds(icao)
+        pos = int(i)
+        # index 与 pos 本应恒等（数据层 `_build_window` 保证），这里仍兜一次底：
+        # 万一将来换了数据源，宁可多一次线性查找，也不要静默显示成另一帧。
+        if not (0 <= pos < len(refs)) or refs[pos].index != pos:
+            found = next((k for k, r in enumerate(refs) if r.index == i), None)
+            if found is None:
+                raise KeyError(f"{icao} 没有序号 {i} 的帧（共 {len(refs)} 帧）")
+            pos = found
+        pred = self.pred_at(icao, pos)
         return self._assemble(
-            icao, ws[pos], self._preds[icao][pos], pos=pos, total=len(refs),
+            icao, self.source.window(icao, pos), pred, pos=pos, total=len(refs),
             gap_min=refs[pos].gap_min, contiguous=refs[pos].contiguous,
             prev_index=refs[pos - 1].index if pos > 0 else None,
-            next_index=refs[pos + 1].index if pos + 1 < len(refs) else None)
+            next_index=refs[pos + 1].index if pos + 1 < len(refs) else None,
+            split=refs[pos].split)
 
     def live_snapshot(self, icao: str, w: Window, pred: Prediction, total: int,
                       stream: Dict[str, Any], pos: int) -> Dict[str, Any]:
@@ -456,7 +602,7 @@ class DashboardState:
 
     def _assemble(self, icao: str, w: Window, pred: Prediction, *, pos: int, total: int,
                   gap_min: int, contiguous: bool, prev_index: Optional[int],
-                  next_index: Optional[int]) -> Dict[str, Any]:
+                  next_index: Optional[int], split: str = "") -> Dict[str, Any]:
         frame = {
             "icao": icao, "index": pos, "window_index": w.index, "pos": pos, "total": total,
             "timestamp": str(w.timestamp)[:16],
@@ -464,6 +610,8 @@ class DashboardState:
             "forecast_target": str(np.datetime64(w.timestamp) + np.timedelta64(96 * 15, "m"))[:16],
             "num_runways": w.num_runways, "gap_min": gap_min, "contiguous": contiguous,
             "prev_index": prev_index, "next_index": next_index, "mode": "replay",
+            #: 该帧来自 train / val / test 哪一份（实时流攒出来的帧没有这个信息，留空）
+            "split": split,
             # 输入体检结果：ok=False 时界面必须显式警示，且此时模型未参与
             "data_quality": dict(w.data_quality or {"ok": True, "issues": []}),
             "source": "AWOS 跑道观测（96 步 × 15 min = 24 h）+ METAR 例行报告",

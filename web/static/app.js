@@ -6,7 +6,7 @@
  * 三条铁律：
  *   1. 界面不出现任何写死的数字 —— 拔掉后端就空，接上就有值。
  *   2. 每个派生数字都带 source（模型/物理/规则/常量），渲染时统一挂 tooltip。
- *   3. 稀疏采样显式标注（斜纹 + 间隔分钟数），绝不伪装成连续序列。
+ *   3. 采样密度由服务端实测后显式标注（斜纹 + 间隔分钟数），绝不把间断当成连续。
  */
 'use strict';
 
@@ -16,8 +16,8 @@ const S = {
   meta: null,
   mode: 'replay',        // 'replay' | 'live'
   icao: null,
-  frames: [],            // 采样帧列表（稀疏）
-  pos: 0,                // 当前帧在 frames 中的位置
+  frames: [],            // 当前时间轴片段的帧列表
+  pos: 0,                // 当前帧在 frames 中的位置（片段内相对位置）
   snap: null,
   snapCache: new Map(),  // index -> snapshot
   selectedRunway: null,  // null | runway index
@@ -26,6 +26,15 @@ const S = {
   timer: null,
   bookmarks: [],         // danger_bookmark 为真的 pos
   latency: null,
+  // ---- 时间轴片段（全量数据集 27101 帧，不能整份塞给浏览器）----
+  posStart: 0,           // frames[0] 的**绝对**帧号（= frames[i].index）
+  posEnd: 0,             // frames 之后的第一个绝对帧号
+  total: 0,              // 该机场总帧数
+  dataset: null,         // {first, last, total, step_min}
+  spanMin: 10080,        // 时间轴跨度（分钟）
+  startTime: '',         // 片段起点（UTC 字符串，与数据同一时钟）
+  splitRanges: [],       // 各 split 的区间，用于显示"这一帧属于哪一份"
+  sampling: '',          // 采样密度说明（服务端实测，载入机场后才拿得到）
   // ---- 实时流 ----
   es: null,              // EventSource
   liveSnaps: [],         // 最近若干帧的流历史（画事件条）
@@ -39,6 +48,15 @@ const $ = (id) => document.getElementById(id);
 const SVGNS = 'http://www.w3.org/2000/svg';
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 const lerp = (a, b, t) => a + (b - a) * t;
+
+// 数据时钟是 UTC，时间戳按原样显示。**解析与格式化都必须显式带 Z** ——
+// `new Date('2025-07-29T00:00')` 在浏览器里按**本地时区**解析，
+// 这样算出来的整条时间轴会整体偏移 8 小时，且看起来完全合理，极难发现。
+const parseTs = (s) => new Date(String(s).replace(' ', 'T').slice(0, 16) + ':00Z');
+const fmtTs = (d) => d.toISOString().slice(0, 16);
+const shiftTs = (s, minutes) => fmtTs(new Date(parseTs(s).getTime() + minutes * 60000));
+// ISO 字符串按字典序比较即等于按时间比较（同格式、同 UTC）
+const clampTs = (s, lo, hi) => (s < lo ? lo : (s > hi ? hi : s));
 
 function esc(s) {
   return String(s).replace(/[&<>"']/g, (c) =>
@@ -147,8 +165,25 @@ async function boot() {
     const j = await liveControl(st === 'feeding' ? 'pause' : 'resume');
     if (j) $('btn-live-pause').textContent = (j.state === 'feeding') ? '❚❚ 暂停' : '▶ 继续';
   };
-  $('btn-live-reset').onclick = () => { S.liveSnaps = []; liveControl('reset', { from_pos: 0 }); };
+  $('btn-live-reset').onclick = () => { S.liveSnaps = []; liveControl('reset', { from_pos: liveFromPos() }); };
   $('live-rate').onchange = (e) => setLiveRate(Number(e.target.value));
+
+  // 时间轴范围控件：开始时间 + 跨度。两者都只决定"看哪一段"，
+  // 不改变数据本身 —— 换完立刻按新片段重取一次帧列表。
+  $('start-time').onchange = (e) => {
+    S.startTime = e.target.value || S.startTime;
+    loadSpan({});
+  };
+  $('span').onchange = (e) => {
+    S.spanMin = Number(e.target.value) || S.spanMin;
+    loadSpan({});
+  };
+  $('btn-latest').onclick = () => {
+    if (!S.dataset) return;
+    // 末尾那一段：起点 = 数据末尾 − 跨度，再夹回数据起点
+    S.startTime = clampTs(shiftTs(S.dataset.last, -S.spanMin), S.dataset.first, S.dataset.last);
+    loadSpan({});
+  };
 
   window.addEventListener('resize', debounce(() => { renderTimeline(); renderSeries(); renderCrosswindChart(); }, 120));
   document.addEventListener('keydown', onKey);
@@ -156,11 +191,17 @@ async function boot() {
   renderFooter();
   renderDrawer();
 
-  // 深链：?icao=ZBAD&i=123 直接跳到某帧（录屏与验收用）
+  // 深链：?icao=ZBAD&t=2025-07-29T00:00&span=10080&i=15196&mode=replay
+  // （录屏与验收用；i 是**绝对**帧号）
   const q = new URLSearchParams(location.search);
   const wantIcao = (q.get('icao') || '').toUpperCase();
   const start = S.meta.airports.includes(wantIcao) ? wantIcao : S.meta.airports[0];
   $('airport').value = start;
+
+  const wantSpan = Number(q.get('span') || 0);
+  if (wantSpan > 0) { S.spanMin = wantSpan; $('span').value = String(wantSpan); }
+  const wantT = q.get('t');
+  if (wantT) S.startTime = wantT;
 
   // 默认进【实时】：进界面即开始按设定节奏运转，随时可点【回放】切回去。
   // ?mode=replay 或 ?mode=live 可覆盖。
@@ -169,46 +210,112 @@ async function boot() {
 
   // 载入帧列表即可，不必先取一次回放快照 —— 实时模式马上会被推送覆盖，
   // 少一次 /api/snapshot 往返，也让首屏更快出现内容。
-  await selectAirport(start, { fetch: mode === 'replay' });
+  const wantI = q.get('i');
+  await selectAirport(start, {
+    fetch: mode === 'replay',
+    absPos: (wantI !== null && wantI !== '') ? Number(wantI) : null,
+  });
 
-  if (mode === 'live') {
-    enterLive(start);
-  } else {
-    const wantI = q.get('i');
-    if (wantI !== null) {
-      const idx = Number(wantI);
-      const p = S.frames.findIndex((f) => f.index === idx);
-      if (p >= 0) await show(p);
-    }
+  if (mode === 'live') enterLive(start);
+}
+
+// ------------------------------------------------------------------ 时间轴片段
+
+//: `/api/range` 的结果按机场缓存 —— 它是"数据集的起止时间"，不随界面操作变化。
+const RANGE_CACHE = new Map();
+
+/** 取（并缓存）数据集时间跨度。时间选择器的上下界靠它。 */
+async function ensureRange(icao) {
+  if (RANGE_CACHE.has(icao)) {
+    applyRange(RANGE_CACHE.get(icao));
+    return RANGE_CACHE.get(icao);
+  }
+  const r = await api(`/api/range?icao=${icao}`);
+  RANGE_CACHE.set(icao, r);
+  applyRange(r);
+  return r;
+}
+
+function applyRange(r) {
+  S.dataset = { first: r.first, last: r.last, total: r.total, step_min: r.step_min };
+  S.total = r.total;
+  S.splitRanges = r.split_ranges || [];
+  // 采样密度只有载入某个机场之后才算得出来，所以它跟着 /api/range 回来。
+  // 抽屉是开机时就渲染的，那时还没载入任何机场 —— 这里拿到就顺手刷新一次。
+  if (r.sampling) { S.sampling = r.sampling; renderDrawer(); }
+  const inp = $('start-time');
+  if (inp) {
+    // datetime-local 的 min/max 用同一个 UTC 字符串：**不转本地时区**。
+    // 数据的时钟是 UTC，选择器里显示的就是数据的时刻。
+    inp.min = r.first;
+    inp.max = r.last;
   }
 }
 
-async function selectAirport(icao, opts) {
-  const doFetch = !opts || opts.fetch !== false;
-  if (S.playing) setPlaying(false);
-  if (S.mode === 'live') {
-    // 实时模式下切机场 = 让服务端换流，由推送驱动重绘，不走回放路径
-    S.icao = icao;
-    S.liveSnaps = [];
-    S.selectedRunway = null;
-    await liveControl('start', { icao });
-    return;
+/**
+ * 取当前机场、当前开始时间与跨度的那一段帧。
+ *
+ * 全量数据每机场 27101 帧，整份发给浏览器既慢（约 7 MB JSON）也画不出来，
+ * 所以时间轴永远是**片段**：`loadSpan()` 负责换片段，`step()` 负责在片段内切帧。
+ */
+async function loadSpan(opts) {
+  const o = opts || {};
+  const r = await ensureRange(S.icao);
+  if (!S.startTime) S.startTime = r.first;
+  S.startTime = clampTs(S.startTime, r.first, r.last);
+
+  const fr = await api(`/api/frames?icao=${S.icao}&span_min=${S.spanMin}`
+    + `&start=${encodeURIComponent(S.startTime)}`);
+  S.frames = fr.frames;
+  S.posStart = fr.pos_start;
+  S.posEnd = fr.pos_end;
+  S.total = fr.total;
+  if (fr.dataset) applyRange({ ...fr.dataset, split_ranges: S.splitRanges });
+  S.bookmarks = S.frames.map((f, i) => (f.danger_bookmark ? i : -1)).filter((i) => i >= 0);
+  $('chip-bookmarks').textContent = `⚠ 关注帧 ${S.bookmarks.length}`;
+  $('chip-bookmarks').className = 'chip' + (S.bookmarks.length ? ' warn' : '');
+  if (S.frames.length) $('start-time').value = S.frames[0].timestamp;
+
+  // 落在哪一帧：显式指定绝对帧号就用它，否则片段第一帧
+  let rel = 0;
+  if (o.absPos !== undefined && o.absPos !== null && !Number.isNaN(o.absPos)) {
+    rel = Number(o.absPos) - S.posStart;
   }
+  S.pos = clamp(rel, 0, Math.max(0, S.frames.length - 1));
+  renderTimeline();
+  if (o.fetch !== false) await show(S.pos);
+}
+
+//: 实时流从哪一帧开始 —— 优先接上当前正在看的帧，否则用片段起点。
+function liveFromPos() {
+  const cur = S.frames && S.frames[S.pos];
+  return cur ? cur.index : (S.posStart || 0);
+}
+
+async function selectAirport(icao, opts) {
+  const o = opts || {};
+  const doFetch = o.fetch !== false;
+  if (S.playing) setPlaying(false);
+  // 只有**真的换机场**才把开始时间复位。首次选择时 S.icao 还是 null，
+  // 若把它也算成"切换"，深链里的 ?t=2025-07-28 会在 boot 里被悄悄清掉 ——
+  // 表现为"传了 t 却总是停在数据集起点"，而且没有任何报错。
+  const switching = S.icao !== null && icao !== S.icao;
   S.icao = icao;
   S.selectedRunway = null;
   S.snapCache.clear();
   S.snap = null;
+  if (switching) S.startTime = '';          // 换机场回到数据集起点
 
-  const fr = await api(`/api/frames?icao=${icao}`);
-  S.frames = fr.frames;
-  S.bookmarks = S.frames.map((f, i) => (f.danger_bookmark ? i : -1)).filter((i) => i >= 0);
-  $('chip-bookmarks').textContent = `⚠ 关注帧 ${S.bookmarks.length}`;
-  $('chip-bookmarks').className = 'chip' + (S.bookmarks.length ? ' warn' : '');
+  if (S.mode === 'live') {
+    // 实时模式下切机场 = 让服务端换流，由推送驱动重绘，不走回放路径
+    S.liveSnaps = [];
+    await ensureRange(icao);
+    if (o.absPos !== undefined && o.absPos !== null) S.posStart = Number(o.absPos);
+    await liveControl('start', { icao, from_pos: S.posStart });
+    return;
+  }
 
-  // 默认停在第一个危险书签（演示视频主线：直接看到危险时刻）
-  S.pos = S.bookmarks.length ? Math.max(0, S.bookmarks[0] - 3) : 0;
-  renderTimeline();
-  if (doFetch) await show(S.pos);
+  await loadSpan({ fetch: doFetch, absPos: o.absPos });
 
   // 时延异步拉取，不阻塞首屏
   api(`/api/latency?icao=${icao}`).then((d) => { S.latency = d; renderLatency(); })
@@ -237,9 +344,58 @@ async function show(pos) {
   renderAll(true);
 }
 
+//: 片段滑动的互斥锁 —— 滚动要重新取帧（异步），连按方向键时不能并发
+let scrolling = false;
+
+/**
+ * 把时间轴整体挪一段（回放走到片段边界时用）。
+ *
+ * 片段是有界的（27101 帧画不出来），但"回放"不该在边界上停住 ——
+ * 往前把片段接上去继续播，用户只感到时间在走。
+ */
+async function scrollSpan(dir) {
+  if (scrolling || !S.dataset || !S.frames.length) return;
+  scrolling = true;
+  try {
+    const stepMin = S.dataset.step_min || 15;
+    let want;
+    if (dir > 0) {
+      // 往后：新片段从"当前片段末尾的下一帧"开始
+      want = shiftTs(S.frames[S.frames.length - 1].timestamp, stepMin);
+    } else {
+      // 往前：新片段要**以当前片段第一帧的前一帧结尾**。
+      // 片段两端都含（[S, S+span] 共 span/step+1 帧），所以起点要退 span+step，
+      // 只退 span-step 会让"前一帧"落在当前位置的**后面**，按 ← 反而往前走。
+      want = shiftTs(S.frames[0].timestamp, -(S.spanMin + stepMin));
+    }
+    want = clampTs(want, S.dataset.first, S.dataset.last);
+    if (want === S.startTime) return;          // 已经在数据边缘，无片段可挪
+    S.startTime = want;
+    await loadSpan({});
+    await show(dir > 0 ? 0 : S.frames.length - 1);
+  } finally {
+    scrolling = false;
+  }
+}
+
 function step(d) {
   setPlaying(false);
-  show(S.pos + d);
+  const next = S.pos + d;
+  if (next < 0 || next >= S.frames.length) { scrollSpan(d); return; }
+  show(next);
+}
+
+/** Home / End：跳到**整个数据集**的首段 / 末段（不是当前片段的两端）。 */
+async function jumpEdge(which) {
+  if (!S.dataset) return;
+  if (which === 'first') {
+    if (S.startTime !== S.dataset.first) { S.startTime = S.dataset.first; await loadSpan({}); }
+    else await show(0);
+    return;
+  }
+  const last = clampTs(shiftTs(S.dataset.last, -S.spanMin), S.dataset.first, S.dataset.last);
+  if (S.startTime !== last) { S.startTime = last; await loadSpan({}); }
+  await show(S.frames.length - 1);
 }
 
 function jumpBookmark() {
@@ -259,8 +415,13 @@ function setPlaying(on) {
   if (on) {
     const ms = Math.round(600 / S.speed);
     S.timer = setInterval(() => {
-      if (S.pos >= S.frames.length - 1) { setPlaying(false); return; }
-      show(S.pos + 1);
+      const next = S.pos + 1;
+      if (next >= S.frames.length) {
+        if (S.posEnd >= S.total) { setPlaying(false); return; }   // 数据到头了
+        scrollSpan(1);                                            // 接下一段继续播
+        return;
+      }
+      show(next);
     }, ms);
   }
 }
@@ -272,7 +433,9 @@ function cycleSpeed() {
 }
 
 function onKey(e) {
-  if (e.target.tagName === 'SELECT') return;
+  // SELECT 有方向键语义；INPUT 是新增的开始时间选择器 —— 在里面敲空格/方向键
+  // 绝不能触发切帧或播放，否则改个时间就会顺带把时间轴动掉。
+  if (e.target.tagName === 'SELECT' || e.target.tagName === 'INPUT') return;
 
   // 实时模式下，帧由服务端推送，键盘不做逐帧控制
   if (S.mode === 'live') {
@@ -296,8 +459,8 @@ function onKey(e) {
     case 'ArrowLeft':  e.preventDefault(); step(-1); break;
     case 'ArrowRight': e.preventDefault(); step(1); break;
     case ' ':          e.preventDefault(); setPlaying(!S.playing); break;
-    case 'Home':       e.preventDefault(); setPlaying(false); show(0); break;
-    case 'End':        e.preventDefault(); setPlaying(false); show(S.frames.length - 1); break;
+    case 'Home':       e.preventDefault(); setPlaying(false); jumpEdge('first'); break;
+    case 'End':        e.preventDefault(); setPlaying(false); jumpEdge('last'); break;
     case 'd': case 'D': jumpBookmark(); break;
     case 'l': case 'L': enterLive(S.icao); break;
     case 'a': case 'A': {
@@ -384,8 +547,9 @@ function enterLive(icao) {
     if (p) { p.className = 'pulse idle'; p.textContent = '○ 连接中断，重连中'; }
   };
 
-  // 让服务端开始推（幂等）
-  liveControl('start', { icao: S.icao });
+  // 让服务端开始推（幂等）。**从当前所在的那一帧起推** —— 不传 from_pos 就会
+  // 从数据集第 0 帧（2025-02-20）开始，与用户刚在看的时间完全脱节。
+  liveControl('start', { icao: S.icao, from_pos: liveFromPos() });
 }
 
 function closeLive() {
@@ -405,17 +569,22 @@ async function exitLive() {
   $('btn-bookmark').hidden = false;
 
   // 切回放时对齐到实时流刚推到的那个时刻。
-  // 用 frame.index 而不是 timestamp 字符串：实时那条帧序号来自服务端的流位置，
-  // 与回放列表的序号同源，比字符串比较可靠。
+  // 全量数据下这一步必须**先把片段挪过去**：实时停在第 20000 帧时，
+  // 时间轴若还停在 2 月那一段，`findIndex` 找不到该帧、会静默落到别的帧上。
   const liveIdx = S.snap && S.snap.frame ? S.snap.frame.index : null;
-  await selectAirport(S.icao, { fetch: false });
-
-  let target = S.bookmarks.length ? Math.max(0, S.bookmarks[0] - 3) : 0;
-  if (liveIdx !== null && liveIdx !== undefined) {
-    const p = S.frames.findIndex((f) => f.index === liveIdx);
-    if (p >= 0) target = p;
+  const liveTs = S.snap && S.snap.frame ? S.snap.frame.timestamp : null;
+  if (liveTs && S.dataset) {
+    // 片段末尾往里留一个步长，保证实时那一帧落在片段内
+    const stepMin = S.dataset.step_min || 15;
+    S.startTime = clampTs(shiftTs(liveTs, -(S.spanMin - stepMin)),
+                          S.dataset.first, S.dataset.last);
   }
-  await show(target);
+  await selectAirport(S.icao, { fetch: liveIdx === null || liveIdx === undefined,
+                                absPos: liveIdx });
+  if (liveIdx === null || liveIdx === undefined) {
+    // 实时还没推过任何一帧：退回到第一个关注帧附近
+    await show(S.bookmarks.length ? Math.max(0, S.bookmarks[0] - 3) : 0);
+  }
 }
 
 async function liveControl(action, extra) {
@@ -556,9 +725,19 @@ function renderTopbar() {
     $('chip-frame').className = 'chip on';
   } else {
     $('window-span').textContent = boundsLabel(f);
-    $('chip-frame').textContent = `帧 ${f.pos + 1}/${f.total}　${f.icao} · ${f.num_runways} 跑道`;
+    // 片段有界（全量数据每机场 27101 帧），所以除了绝对序号，也报当前片段的范围，
+    // 免得把"帧 700/27101"误读成"数据只有 700 帧"。
+    const seg = (S.posStart !== S.posEnd)
+      ? `　片段 ${S.posStart + 1}–${S.posEnd}` : '';
+    $('chip-frame').textContent =
+      `帧 ${f.pos + 1}/${f.total}${seg}　${f.icao} · ${f.num_runways} 跑道`;
     $('chip-frame').className = 'chip on';
   }
+
+  // 数据段：train / val / test。三份的用途与评价口径不同，必须能分辨
+  const split = (S.mode === 'live') ? '' : (S.frames[S.pos] && S.frames[S.pos].split) || '';
+  $('chip-split').textContent = split ? `数据段 ${split}` : '数据段 —';
+  $('chip-split').className = 'chip' + (split ? ' on' : '');
 
   const rl = S.mode === 'live'
     ? (S.snap.decision.rule.level ?? -1)
@@ -584,8 +763,9 @@ function renderTopbar() {
     c.textContent = `间隔 ${gap} min`;
     c.className = 'chip warn';
     c.setAttribute('data-tip', `本次观测与上一次相隔 <b>${gap} 分钟</b>。<br>` +
-      `这是<b>数据集真实的采样密度</b>（子集中位间隔约 7 小时），不是 15 分钟实时节奏。<br>` +
-      `因此窗口整体跳变；只有间隔 15 分钟时才会平滑滑动一格。`);
+      `全量数据是<b>连续 15 分钟序列</b>，正常应为 15 分钟；超过 `
+      + `${S.meta.gap_threshold_min} 分钟说明这一段采样有间断，窗口会整体跳变，` +
+      `时间轴上以斜纹标出。`);
   } else {
     c.textContent = gap > 0 ? `间隔 ${gap} min` : (S.mode === 'live' ? '流起点' : '采样起点');
     c.className = 'chip ok';
@@ -812,7 +992,7 @@ function renderSkillLine() {
     `MAE（m/s）模型 / persistence：` +
     hs.map((h) => `T+${h} ${num(mdl[String(h)], 3)} / ${num(pers[String(h)], 3)}`).join(' · ') + `<br>` +
     `<span class="dim">技巧分为离线验证值（完整 Aero-Task test，n=105508，逐跑道）；` +
-    `本演示子集上不重算，故属外部事实而非服务端推导值。${esc(sk.caveat || '')}</span>`);
+    `本服务不重算，故属外部事实而非服务端推导值。${esc(sk.caveat || '')}</span>`);
 }
 
 /** 各预报时程的触发原因 —— 每个时程一行，不堆面板。 */
@@ -1036,6 +1216,14 @@ function renderAttribution() {
 
 // ------------------------------------------------------------------ ⑤ 时间轴
 
+/** 时间轴：小跨度逐帧画点，大跨度按**像素列聚合**。
+ *
+ * 为什么必须聚合：全量数据一段 7 天就是 673 帧，30 天 2881 帧。旧实现把每帧都
+ * 画成 band + circle（约 3 个节点/帧），27101 帧会有 ~8 万个 SVG 节点，
+ * 布局与绘制直接卡死，而且点间距不足 1 px、只会糊成一片。
+ * 聚合成"每列取最坏等级"之后，节点数与跨度无关（约等于像素宽度），
+ * 而且在一列里**危险优先**，长跨度下反而更容易看出危险时段。
+ */
 function renderTimeline() {
   const host = $('timeline');
   if (!S.frames.length) return;
@@ -1045,36 +1233,64 @@ function renderTimeline() {
   const padL = 10, padR = 10, padT = 22, laneH = 30;
 
   const n = S.frames.length;
-  const x = (i) => padL + (W - padL - padR) * (n === 1 ? 0.5 : i / (n - 1));
+  const inner = Math.max(1, W - padL - padR);
+  const x = (i) => padL + inner * (n === 1 ? 0.5 : i / (n - 1));
   const ruleY = padT + laneH * 0.5;
+  const perFrame = n <= 1 || inner / (n - 1) >= 4;   // 每帧 ≥ 4 px 才逐帧画
 
   let s = `<svg width="100%" height="${H}" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">`;
 
-  // 规则口径：连续段画带（按实际采样点连接），间断处画斜纹
-  for (let i = 1; i < n; i++) {
-    const a = S.frames[i - 1], b = S.frames[i];
-    if (!b.contiguous) continue;
-    if (a.rule_level !== b.rule_level) continue;
-    s += `<rect x="${x(i - 1).toFixed(1)}" y="${ruleY - 5}" width="${Math.max(0, x(i) - x(i - 1)).toFixed(1)}" ` +
-      `height="10" fill="${levelColor(a.rule_level)}" opacity="0.55"/>`;
-  }
-  // 间断处：斜纹
-  for (let i = 1; i < n; i++) {
-    if (S.frames[i].contiguous) continue;
-    const w = Math.max(4, x(i) - x(i - 1));
-    s += `<rect x="${x(i - 1).toFixed(1)}" y="${ruleY - 5}" width="${w.toFixed(1)}" height="10" fill="url(#hatch)"/>`;
-  }
-  // 采样点
-  for (let i = 0; i < n; i++) {
-    const f = S.frames[i];
-    const c = levelColor(f.rule_level);
-    s += `<circle cx="${x(i).toFixed(1)}" cy="${ruleY}" r="${i === S.pos ? 5 : 3}" ` +
-      `fill="${c}" stroke="${i === S.pos ? '#E6EDF3' : 'none'}" stroke-width="1.5"/>`;
-  }
-
-  // 危险书签
-  for (const p of S.bookmarks) {
-    s += `<text x="${x(p).toFixed(1)}" y="${padT - 8}" text-anchor="middle" fill="#FF4D4F" font-size="11">▲</text>`;
+  if (perFrame) {
+    // 规则口径：连续段画带（按实际采样点连接），间断处画斜纹
+    for (let i = 1; i < n; i++) {
+      const a = S.frames[i - 1], b = S.frames[i];
+      if (!b.contiguous) continue;
+      if (a.rule_level !== b.rule_level) continue;
+      s += `<rect x="${x(i - 1).toFixed(1)}" y="${ruleY - 5}" width="${Math.max(0, x(i) - x(i - 1)).toFixed(1)}" ` +
+        `height="10" fill="${levelColor(a.rule_level)}" opacity="0.55"/>`;
+    }
+    for (let i = 1; i < n; i++) {
+      if (S.frames[i].contiguous) continue;
+      const w = Math.max(4, x(i) - x(i - 1));
+      s += `<rect x="${x(i - 1).toFixed(1)}" y="${ruleY - 5}" width="${w.toFixed(1)}" height="10" fill="url(#hatch)"/>`;
+    }
+    for (let i = 0; i < n; i++) {
+      const f = S.frames[i];
+      const c = levelColor(f.rule_level);
+      s += `<circle cx="${x(i).toFixed(1)}" cy="${ruleY}" r="${i === S.pos ? 5 : 3}" ` +
+        `fill="${c}" stroke="${i === S.pos ? '#E6EDF3' : 'none'}" stroke-width="1.5"/>`;
+    }
+    for (const p of S.bookmarks) {
+      s += `<text x="${x(p).toFixed(1)}" y="${padT - 8}" text-anchor="middle" fill="#FF4D4F" font-size="11">▲</text>`;
+    }
+  } else {
+    // 按像素列聚合：一列里取**最坏**等级，危险优先，其次受限
+    const cols = Math.max(1, Math.floor(inner));
+    const colW = inner / cols;
+    const colOf = (i) => clamp(Math.floor((x(i) - padL) / colW), 0, cols - 1);
+    const worst = new Int8Array(cols).fill(-1);
+    const hatch = new Uint8Array(cols);
+    const mark = new Uint8Array(cols);
+    for (let i = 0; i < n; i++) {
+      const f = S.frames[i];
+      const c = colOf(i);
+      if (f.rule_level > worst[c]) worst[c] = f.rule_level;
+      if (!f.contiguous) hatch[c] = 1;
+      if (f.danger_bookmark) mark[c] = 1;
+    }
+    for (let c = 0; c < cols; c++) {
+      const x0 = padL + c * colW;
+      const wpx = Math.ceil(colW) + 0.5;
+      // 未标注（-1）用灰，绝不落进"正常"的绿色 —— 那会把坏数据画成好消息
+      s += `<rect x="${x0.toFixed(1)}" y="${ruleY - 5}" width="${wpx}" height="10" ` +
+        `fill="${levelColor(worst[c])}" opacity="${worst[c] >= 0 ? 0.75 : 0.35}"/>`;
+      if (hatch[c]) {
+        s += `<rect x="${x0.toFixed(1)}" y="${ruleY - 5}" width="${wpx}" height="10" fill="url(#hatch)"/>`;
+      }
+      if (mark[c]) {
+        s += `<rect x="${(x0 + colW / 2 - 1).toFixed(1)}" y="${padT - 12}" width="2" height="7" fill="#FF4D4F"/>`;
+      }
+    }
   }
 
   // 天气现象：当前帧。它只有两态（有/无具体天气现象），故画二值色；
@@ -1082,6 +1298,8 @@ function renderTimeline() {
   const phState = (S.snap && S.snap.decision.phenomenon)
     ? S.snap.decision.phenomenon.state : 'unknown';
   if (S.snap) {
+    s += `<line x1="${x(S.pos).toFixed(1)}" y1="${padT - 14}" x2="${x(S.pos).toFixed(1)}" y2="${ruleY + 9}" ` +
+      `stroke="#E6EDF3" stroke-width="1" opacity="0.5"/>`;
     s += `<polygon points="${x(S.pos) - 6},${ruleY + 16} ${x(S.pos) + 6},${ruleY + 16} ${x(S.pos)},${ruleY + 24}" ` +
       `fill="${phColor(phState)}"/>`;
     s += `<text x="${x(S.pos)}" y="${H - 4}" text-anchor="middle" fill="#E6EDF3" font-size="10">${esc(S.snap.frame.timestamp)}</text>`;
@@ -1101,17 +1319,24 @@ function renderTimeline() {
     const r = svg.getBoundingClientRect();
     const scale = W / r.width;
     const cx = (e.clientX - r.left) * scale;
-    const i = n === 1 ? 0 : Math.round((cx - padL) / ((W - padL - padR) / (n - 1)));
+    const i = n === 1 ? 0 : Math.round((cx - padL) / (inner / (n - 1)));
     setPlaying(false);
     show(clamp(i, 0, n - 1));
   };
+
+  const seg = `本段 ${esc(S.frames[0].timestamp)} → ${esc(S.frames[n - 1].timestamp)}` +
+    `（${n} 帧，${S.posStart}–${S.posEnd - 1} / 共 ${S.total} 帧）`;
   attachTip(svg,
     `<span class="t-src">时间轴</span><br>` +
     `底色带 = <b>运行限制</b>（物理阈值判定，红黄绿三档）；三角标记 = <b>天气现象</b>` +
     `（取自 METAR 报文，浅蓝=良好 / 橙=有现象或不明）。<br>` +
-    `圆点 = 实际采样帧，共 ${n} 帧。<br>` +
+    seg + `<br>` +
+    (perFrame
+      ? `圆点 = 实际采样帧（每帧 ≥ 4 px，逐帧绘制）。<br>`
+      : `<b>已按像素列聚合</b>：每列取该列内<span style="color:#FF4D4F">最坏</span>等级，` +
+        `红色小块 = 该列内有危险帧。<br>`) +
     `<span style="color:#FFB020">斜纹区 = 相邻采样间隔 &gt; ${S.meta.gap_threshold_min} 分钟，不是连续序列。</span><br>` +
-    `点击任意位置可跳帧。`);
+    `点击任意位置可跳帧；改顶栏的开始时间/跨度可换一段。`);
 }
 
 function renderSeries() {
@@ -1137,7 +1362,7 @@ function renderSeries() {
 
   const tip = `<span class="t-src">物理计算</span><br>取自当前窗口内部 <b>96 个真实时间步</b>` +
     `（${esc(ser.start)} → ${esc(ser.end)}，15 分钟一步）。<br>` +
-    `这是连续观测，与上方稀疏的采样帧无关。<br>${esc(ser.source)}`;
+    `这是连续观测，窗口内部 96 个时间步一步不缺。<br>${esc(ser.source)}`;
   attachTip($('ser-wind').parentElement, tip);
   attachTip($('ser-cross').parentElement, tip);
 }
@@ -1239,9 +1464,9 @@ function renderDrawer() {
       <tr><td>天气码取值</td><td>${esc((d.weather_labels_present || []).join(', '))}（词表 21 类，实测仅少数）</td></tr>
     </table>
     <div class="caveat">
-      <b>采样是抽样的，不是连续 15 分钟序列。</b>
-      各机场约 100 个采样窗口，间隔中位数约 7 小时；时间轴上相邻采样点之间的间隔用斜纹标出。
-      但<b>每个窗口内部</b>的 96 个时间步是真实连续的，底部曲线取自这里。
+      <b>采样密度（由服务端实测给出，界面不另写一份）：</b>
+      ${esc(S.sampling || m.sampling || '')}<br>
+      每个窗口内部的 96 个时间步都是真实观测，底部曲线取自这里。
     </div>
 
     <h3>风险阈值（占位值）</h3>
@@ -1302,7 +1527,7 @@ function renderDrawer() {
       <b>T+1 与 persistence 打平（差 1.4%）</b>—— 15 分钟的风自相关极高，这是物理上的硬边界，
       不是模型缺陷。<b>T+4 / T+8 有约 20% 正技巧</b>。<br>
       ⚠ <b>RMSE 在 T+4/T+8 比 persistence 差 2~8%</b>（MAE 大幅改善但尾部更重）。<br>
-      技巧分为<b>离线验证值</b>（完整 Aero-Task test，n=105508，逐跑道）；本演示子集上<b>不重算</b>，
+      技巧分为<b>离线验证值</b>（完整 Aero-Task test，n=105508，逐跑道）；本服务<b>不重算</b>，
       属外部事实而非服务端推导值。<br>
       预报时程的<b>能见度 / 云高沿用当前观测</b>（模型不预报它们），故其等级是混合量。
     </div>
@@ -1393,11 +1618,10 @@ function renderDrawer() {
        经 AeroWF <b>真实推理</b> → 通过 <b>Server-Sent Events</b> 推给浏览器。</p>
     <div class="caveat">
       <b>这是"历史回放 · 调度压缩"，不是在线 AWOS 接入。</b>
-      观测取自已发布的<b>真实采样帧</b>，推送节奏被压缩（默认 1 秒/帧）；
-      而两次观测之间的<b>真实时间间隔</b>（常为数百分钟）原样显示在顶栏。
-      本子集各机场仅 100 帧、间隔中位约 7 小时，<b>不具备 15 分钟连续序列</b>，
-      因此窗口在大多数 tick 上会整体跳变；只有间隔 15 分钟时才平滑滑动一格。
-      我们选择如实标注，而不是把抽样数据伪装成连续流。
+      观测取自已发布的<b>真实采样帧</b>（全量数据为连续 15 分钟序列），
+      推送节奏可切到 <b>1:1 真实（15 min/条）</b>，压缩倍率在顶栏与下表如实标出。<br>
+      进入实时（或点 <b>⟲ 重放</b>）时，服务端从<b>当前正在看的那一帧</b>开始推，
+      不是从数据集第 0 帧重新开始 —— 否则刚在看 7 月台风，一进实时却跳回 2 月。
     </div>
     <table>
       <tr><td>本帧推理耗时</td><td>${cmText}</td></tr>

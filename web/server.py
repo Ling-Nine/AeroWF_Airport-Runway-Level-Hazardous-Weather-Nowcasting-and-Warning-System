@@ -32,7 +32,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, Optional
 from urllib.parse import parse_qs, unquote, urlparse
 
-from .state import DashboardState
+from .state import DEFAULT_SPAN_MIN, DashboardState
 
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 MAX_QUERY_LEN = 4096
@@ -140,7 +140,17 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 return self._json(self.state.meta())
             if path == "/api/frames":
                 icao = self._icao(query)
-                return self._json({"icao": icao, "frames": self.state.frames(icao)})
+                start = (query.get("start", [""])[0] or "").strip() or None
+                raw_span = (query.get("span_min", [""])[0] or "").strip()
+                span = DEFAULT_SPAN_MIN
+                if raw_span:
+                    if not raw_span.lstrip("-").isdigit():
+                        return self._error(
+                            400, "参数 span_min 必须是整数分钟（0 = 到数据末尾）")
+                    span = max(0, int(raw_span))
+                return self._json(self.state.frames(icao, start=start, span_min=span))
+            if path == "/api/range":
+                return self._json(self.state.range_info(self._icao(query)))
             if path == "/api/snapshot":
                 icao = self._icao(query)
                 raw_i = query.get("i", [""])[0]
@@ -360,8 +370,9 @@ def serve(
         print("=" * 74)
         print(f"  地址        http://{host}:{port}/")
         print(f"  实时流      http://{host}:{port}/api/live/stream  （SSE）")
-        print(f"  数据        {m['data']['data_dir']}  split={m['data']['split']}  "
-              f"{m['data']['num_windows']} 窗口")
+        d = m["data"]
+        print(f"  数据        {d['data_dir']}  split={d['split']}  "
+              f"{len(d['airports'])} 个机场")
         print(f"  机场        {', '.join(m['airports'])}")
         print(f"  模型        风险 {os.path.basename(state.checkpoint)}"
               f" + 预报 {os.path.basename(state.forecast_checkpoint)}"
@@ -378,10 +389,11 @@ def serve(
         else:
             print("  实时推送    已关闭（--no-live）")
         print("=" * 74)
-        print("  首次访问某机场时会预热该机场全部窗口（批量 16 + 逐帧 batch=1 共约 5~8 秒），"
-              "之后切帧为内存查表。")
+        print("  数据按机场惰性载入：全量 108404 帧的 Window 数组要 3410 MB，故只有")
+        print("  轻量帧索引常驻（约 2 MB/机场），窗口按需重建（实测 0.05 ms/帧）。")
+        print("  首次访问某机场要载入 + 建索引（约 2~3 s），之后切帧不再读盘。")
         print("  实时模式下每次 tick 走一次真实推理（LiveStreamSource 攒帧 → 模型）。")
-        print("  界面上的时延同时给出「在线 batch=1」与「预热摊薄 batch=16」两个口径；")
+        print("  界面上的时延同时给出「在线 batch=1」与「摊薄 batch=16」两个口径；")
         print("  量化结论见抽屉「实测时延与量化」（INT8 实测更慢且结论不一致，故未采用）。")
         print("  Ctrl+C 退出。")
         # 横幅之后就是阻塞的 serve_forever()。stdout 被重定向到文件时是块缓冲，

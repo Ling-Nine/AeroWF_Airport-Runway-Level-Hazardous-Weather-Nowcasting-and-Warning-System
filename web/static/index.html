@@ -18,11 +18,22 @@
       <span class="sep"></span>
       <select id="airport" title="切换机场（跑道数随之变化）"></select>
       <span class="sep"></span>
+      <input type="datetime-local" id="start-time" step="900"
+             title="从这里开始往后看（时钟与数据一致：UTC）。回车或改变即生效">
+      <select id="span" title="时间轴展示多长一段（越长时间轴越密，按像素列聚合）">
+        <option value="1440">1 天</option>
+        <option value="4320">3 天</option>
+        <option value="10080" selected>7 天</option>
+        <option value="43200">30 天</option>
+      </select>
+      <button class="btn" id="btn-latest" title="跳到数据末尾前一段">最新</button>
+      <span class="sep"></span>
       <span id="clock" class="mono">--:--</span>
       <span id="window-span" class="dim mono"></span>
     </div>
     <div class="tb-center">
       <span class="chip" id="chip-frame">帧 —/—</span>
+      <span class="chip" id="chip-split" title="该帧来自 train / val / test 哪一份">数据段 —</span>
       <span class="chip" id="chip-rule">规则 —</span>
       <span class="chip" id="chip-model">模型 —</span>
       <span class="chip warn" id="chip-bookmarks">⚠ 关注帧 0</span>
