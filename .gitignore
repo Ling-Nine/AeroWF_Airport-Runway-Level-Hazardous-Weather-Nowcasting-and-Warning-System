@@ -2,3 +2,6 @@
 /.idea
 /.vscode
 
+# Python 字节码（否则会被顺手提交进来）
+__pycache__/
+*.py[cod]

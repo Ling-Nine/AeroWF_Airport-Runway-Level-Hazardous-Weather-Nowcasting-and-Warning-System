@@ -6,6 +6,15 @@ AeroWF 的分类头是**二分类**（`<GOOD_WX>` vs 其余）。界面要的是
 （正常 / 受限 / 危险），这个划分**只能由可核对的物理阈值给出**。模型只出
 `P(不利天气)`，作为第二口径显示。
 
+## 天气现象名从哪来（不是模型给的）
+
+界面上的「天气现象」直接读 **METAR 报文里的天气码**（`weather_code_id`），那是**实测
+报告**，不是预测。分类头是二分的，本来就分不出雨 / 雾 / 霾，硬让它猜等于编。
+
+分类头剩下的作用是当一条**旁证**：METAR 报"良好"而不利迹象偏高时，界面显示
+「天气现象不明」并给出这个数 —— 见 `RiskThresholds.adverse_hint_p`（不能用 0.5，
+那个头的量程够不到）。
+
 ## 两条口径不独立，界面必须说清
 
 实测：只用 METAR 的能见度就有 AUC 0.946，`metar_only` 到 0.9993 —— 因为
@@ -22,7 +31,10 @@ BR(雾)/HZ(霾)/FG(雾) 这三个类别**本来就是按能见度阈值定义的
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+import json
+import os
+import sys
+from dataclasses import asdict, dataclass, field, fields
 from typing import Any, Dict, List, Optional, Sequence
 
 # ---------------------------------------------------------------- 等级
@@ -34,12 +46,50 @@ RISK_DANGER = 2
 #: 等级名（下标即等级值；`-1` 表示无标签）
 RISK_LEVELS: List[str] = ["正常", "受限", "危险"]
 
-#: 等级 -> 建议动作
+#: 等级 -> 建议动作。
+#: 等级是**机场级**结论（由逐跑道风况取最严得出），所以措辞指向"受影响跑道"
+#: 而不是"该跑道"—— 具体是哪条跑道由归因面板给出。
 LEVEL_ACTION: Dict[int, str] = {
     RISK_NORMAL: "按计划运行",
-    RISK_RESTRICTED: "缩减运行裕度 · 建议人工确认后放行",
-    RISK_DANGER: "停止该跑道运行 / 改换跑道 · 需人工立即介入",
+    RISK_RESTRICTED: "缩减运行裕度 · 建议人工确认后放行（受影响跑道见下方）",
+    RISK_DANGER: "停用 / 改换受影响跑道 · 需人工立即介入（受影响跑道见下方）",
 }
+
+# ---------------------------------------------------------------- 天气现象
+
+#: METAR 天气现象缩写 -> 中文名。**面向值班人员，不出现缩写与"分类头"之类的术语。**
+#: 缩写取自数据自带的 `global_weather_map`（WMO/METAR 标准码），中文名用民航气象常用译法。
+PHENOMENON_ZH: Dict[str, str] = {
+    "+TSRA": "强雷雨", "TSRA": "雷雨", "TS": "雷暴",
+    "+SHRA": "强阵雨", "SHRA": "阵雨",
+    "+RA": "大雨", "RA": "雨", "DZ": "毛毛雨", "RASN": "雨夹雪",
+    "SN": "雪", "SG": "米雪", "PL": "冰粒",
+    "FG": "雾", "BR": "轻雾", "HZ": "霾",
+    "DU": "浮尘", "SA": "扬沙", "DS": "沙尘暴", "SQ": "飑",
+}
+
+GOOD_WEATHER_LABEL = "天气良好"
+UNKNOWN_PHENOMENON_LABEL = "天气现象不明"
+
+
+def phenomenon_label(code_id: Optional[int], vocab: Optional[Dict[int, str]]) -> str:
+    """天气码 -> 面向值班人员的中文名。
+
+    `vocab` 是数据自带的 `id -> 缩写` 映射。查不到就明确说"不明"并带上原始码 ——
+    **不猜**：宁可写"天气现象不明（码 7）"，也不要给一个可能错的现象名。
+
+    注意这里用的是 **METAR 报文里的天气码**，即实测报告，**不是模型的预测**。
+    """
+    if code_id is None:
+        return f"{UNKNOWN_PHENOMENON_LABEL}（无天气码）"
+    abbrev = (vocab or {}).get(int(code_id))
+    if abbrev is None:
+        return f"{UNKNOWN_PHENOMENON_LABEL}（码 {int(code_id)}）"
+    if abbrev == "<GOOD_WX>":
+        return GOOD_WEATHER_LABEL
+    if abbrev in ("<PAD>", "<UNK>"):
+        return f"{UNKNOWN_PHENOMENON_LABEL}（{abbrev}）"
+    return PHENOMENON_ZH.get(abbrev, f"{UNKNOWN_PHENOMENON_LABEL}（{abbrev}）")
 
 #: 归因项严重度 ≥ 这个值时进入面板（< 1 是"接近阈值"，提前预警）
 ATTRIBUTION_FLOOR = 0.8
@@ -57,12 +107,44 @@ class RiskThresholds:
     crosswind_danger_ms: float = 12.9     # ≈ 25 kt
     wind_restricted_ms: float = 15.0
     wind_danger_ms: float = 25.0
-    cavok_force_normal: bool = True       # CAVOK 直接判正常
+    #: CAVOK 时是否**豁免能见度 / 云高两项**的判定（CAVOK 只覆盖这两项 + 天气，
+    #: **不含风**）。字段名曾叫 `cavok_force_normal`，那个名字诱导出"直接判正常"的
+    #: 全局短路实现，把强风也一起放过了 —— 故改名以写明它到底管什么。
+    cavok_skips_vis_ceiling: bool = True
     gust_at_least_restricted: bool = True
+    #: 「另有不利迹象」的判据：METAR 报良好、但不利迹象 ≥ 此值时提示"天气现象不明"。
+    #: ⚠ **不能沿用 0.5**：这个分类头的输出量程远低于 0.5（实测 400 帧：中位 0.05、
+    #: 最大 0.54），拿 0.5 当门槛会让 99% 的帧都显示"天气良好"，把信号全埋掉。
+    #: 0.15 取自本项目在全量验证集上拟合的最优阈值（0.12）附近，属**占位值**。
+    adverse_hint_p: float = 0.15
     version: str = "v0 占位值"
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
+
+    @classmethod
+    def load(cls, path: str) -> "RiskThresholds":
+        """从 JSON 载入。字段名必须与 dataclass 一致 —— 拼错就报错，不静默忽略。
+
+        这是**换机场的唯一入口**：跑道实际运行标准（低能见度运行程序、侧风限制、
+        云底高要求）因机场而异，写死在代码里就无法部署到别的机场。
+        """
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        known = {f.name for f in fields(cls)}
+        unknown = sorted(set(data) - known)
+        if unknown:
+            raise KeyError(f"{path} 里有未知阈值字段 {unknown}；可用字段：{sorted(known)}")
+        missing = sorted(known - set(data))
+        if missing:                       # 缺字段用默认值补，但要说出来（走 stderr）
+            print(f"[thresholds] {path} 未给出 {missing}，沿用默认值", file=sys.stderr)
+        return cls(**data)
+
+    def save(self, path: str) -> None:
+        directory = os.path.dirname(os.path.abspath(path))
+        os.makedirs(directory, exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(asdict(self), fh, ensure_ascii=False, indent=2)
 
 
 # ---------------------------------------------------------------- 物理状态输入
@@ -114,28 +196,35 @@ def rule_level(state: PhysicalState, th: Optional[RiskThresholds] = None):
     level = RISK_NORMAL
     reasons: List[str] = []
 
-    if state.is_cavok and th.cavok_force_normal:
-        return RISK_NORMAL, ["CAVOK：能见度 / 云高 / 天气均良好"]
+    # CAVOK 是**一份 METAR 报文**：能见度 ≥ 10 km、无低于 5000 ft 的云、无显著天气。
+    # 它**不包含风**。所以这里只豁免「能见度 / 云高」两项，绝不全局短路。
+    #
+    # 曾经这里写的是 `if cavok: return RISK_NORMAL, [...]` —— 全局早返回，把风、
+    # 侧风、阵风全跳过了。实测后果：风速 30 m/s（≥ 危险阈值 25）被显示成「正常」，
+    # 而同一帧的归因面板正确列出「风速越限」，两个面板当场自相矛盾；预报时程也被
+    # 同样短路（格子标了越限、表头却写正常）。CAVOK 与强风完全可以同时成立。
+    cavok = bool(state.is_cavok and th.cavok_skips_vis_ceiling)
 
-    if state.visibility_mi is not None:
-        if state.visibility_mi < th.vis_danger_mi:
-            level = _worse(level, RISK_DANGER)
-            reasons.append(f"能见度 {state.visibility_mi:.2f} mi "
-                           f"< 危险阈值 {th.vis_danger_mi} mi")
-        elif state.visibility_mi < th.vis_restricted_mi:
-            level = _worse(level, RISK_RESTRICTED)
-            reasons.append(f"能见度 {state.visibility_mi:.2f} mi "
-                           f"< 受限阈值 {th.vis_restricted_mi} mi")
+    if not cavok:
+        if state.visibility_mi is not None:
+            if state.visibility_mi < th.vis_danger_mi:
+                level = _worse(level, RISK_DANGER)
+                reasons.append(f"能见度 {state.visibility_mi:.2f} mi "
+                               f"< 危险阈值 {th.vis_danger_mi} mi")
+            elif state.visibility_mi < th.vis_restricted_mi:
+                level = _worse(level, RISK_RESTRICTED)
+                reasons.append(f"能见度 {state.visibility_mi:.2f} mi "
+                               f"< 受限阈值 {th.vis_restricted_mi} mi")
 
-    if state.cloud_height_ft is not None:
-        if state.cloud_height_ft < th.ceiling_danger_ft:
-            level = _worse(level, RISK_DANGER)
-            reasons.append(f"云高 {state.cloud_height_ft:.0f} ft "
-                           f"< 危险阈值 {th.ceiling_danger_ft:.0f} ft")
-        elif state.cloud_height_ft < th.ceiling_restricted_ft:
-            level = _worse(level, RISK_RESTRICTED)
-            reasons.append(f"云高 {state.cloud_height_ft:.0f} ft "
-                           f"< 受限阈值 {th.ceiling_restricted_ft:.0f} ft")
+        if state.cloud_height_ft is not None:
+            if state.cloud_height_ft < th.ceiling_danger_ft:
+                level = _worse(level, RISK_DANGER)
+                reasons.append(f"云高 {state.cloud_height_ft:.0f} ft "
+                               f"< 危险阈值 {th.ceiling_danger_ft:.0f} ft")
+            elif state.cloud_height_ft < th.ceiling_restricted_ft:
+                level = _worse(level, RISK_RESTRICTED)
+                reasons.append(f"云高 {state.cloud_height_ft:.0f} ft "
+                               f"< 受限阈值 {th.ceiling_restricted_ft:.0f} ft")
 
     for w in state.winds:
         tag = f"{w.designator} " if getattr(w, "designator", None) else ""
@@ -162,6 +251,11 @@ def rule_level(state: PhysicalState, th: Optional[RiskThresholds] = None):
         level = _worse(level, RISK_RESTRICTED)
         reasons.append("METAR 报有阵风（has_gust=1）")
 
+    if cavok:
+        # CAVOK 与强风可以同时成立（实测过 CAVOK + 30 m/s）。要说清它只管哪三项，
+        # 否则"CAVOK 良好"和"风速越限"并列出现会让人以为哪边算错了。
+        reasons.append("METAR 报 CAVOK：能见度 / 云高 / 天气良好"
+                       + ("（CAVOK **不含风**，风况仍在上方单独判定）" if reasons else ""))
     if not reasons:
         reasons.append("无触发项")
     return level, reasons
@@ -254,4 +348,5 @@ __all__ = [
     "RISK_NORMAL", "RISK_RESTRICTED", "RISK_DANGER", "RISK_LEVELS", "LEVEL_ACTION",
     "ATTRIBUTION_FLOOR", "RiskThresholds", "PhysicalState", "Attribution",
     "SystemConfig", "rule_level", "compute_attribution",
+    "PHENOMENON_ZH", "GOOD_WEATHER_LABEL", "UNKNOWN_PHENOMENON_LABEL", "phenomenon_label",
 ]

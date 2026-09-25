@@ -35,8 +35,8 @@ from typing import Any, Dict, List, Optional, Sequence
 import numpy as np
 import torch
 
-from .adapter import (MODEL_EXO_CATEGORICAL, MODEL_EXO_CONTINUOUS, WIND_CHANNELS,
-                      ChannelMinMax, Window)
+from .adapter import (MODEL_EXO_CATEGORICAL, MODEL_EXO_CONTINUOUS, N_MAX,
+                      WIND_CHANNELS, ChannelMinMax, Window)
 from .runway import RunwayWind, decompose_wind_vectors
 from .risk import (RISK_LEVELS, Attribution, RiskThresholds, compute_attribution,
                    rule_level)
@@ -75,6 +75,8 @@ class Prediction:
     now: HorizonRisk
     forecast: List[HorizonRisk]
     latency_ms: float = 0.0
+    #: 输入体检是否通过。False 时**模型没有参与**，各时程等级均为 -1。
+    data_ok: bool = True
 
     @property
     def p_adverse(self) -> float:
@@ -87,6 +89,8 @@ class Prediction:
     @property
     def model_flag(self) -> str:
         """模型口径的**二值**结论（它是二分类头，给不了三档）。"""
+        if not self.data_ok:
+            return "数据异常 · 未推理"
         return "不利天气" if self.p_adverse >= 0.5 else "无不利天气"
 
 
@@ -165,33 +169,54 @@ class TorchPredictor:
         if not windows:
             return []
         started = time.perf_counter()
-        x, node_mask, exo_cat, exo_cont = self._tensors(windows)
-        with torch.no_grad():
-            logits = self.risk_model(x, mode="classify", exo_categorical=exo_cat,
-                                     exo_continuous=exo_cont, node_mask=node_mask)
-            probs = torch.softmax(logits, dim=-1).cpu().numpy()
-            raw = self.fc_model(x, mode="forecast", exo_categorical=exo_cat,
-                               exo_continuous=exo_cont, node_mask=node_mask)
-            forecast_scaled = raw.cpu().numpy()          # (B, N, H, 2) 缩放空间
-        elapsed_ms = (time.perf_counter() - started) * 1000.0 / len(windows)
 
-        # 预报输出在缩放空间，报 m/s 必须逐通道反算
-        forecast_ms = self._to_ms(forecast_scaled)       # (B, N, H, 2)
+        # 只为**通过输入体检**的窗口跑前向。坏数据（NaN/形状错/越界）不让模型碰 ——
+        # 否则 NaN 会一路传到 softmax，得到的等级看起来正常但毫无意义。
+        ok = [i for i, w in enumerate(windows) if w.ok]
+        probs = np.full((len(windows), 2), np.nan)
+        fc_ms = np.full((len(windows), N_MAX, len(self.horizons), 2), np.nan)
+        if ok:
+            sub = [windows[i] for i in ok]
+            x, node_mask, exo_cat, exo_cont = self._tensors(sub)
+            with torch.no_grad():
+                logits = self.risk_model(x, mode="classify", exo_categorical=exo_cat,
+                                         exo_continuous=exo_cont, node_mask=node_mask)
+                probs_ok = torch.softmax(logits, dim=-1).cpu().numpy()
+                raw = self.fc_model(x, mode="forecast", exo_categorical=exo_cat,
+                                    exo_continuous=exo_cont, node_mask=node_mask)
+                # 预报输出在缩放空间，报 m/s 必须逐通道反算
+                fc_ok = self._to_ms(raw.cpu().numpy())
+            probs[ok] = probs_ok
+            fc_ms[ok] = fc_ok
+        elapsed_ms = (time.perf_counter() - started) * 1000.0 / len(windows)
 
         out: List[Prediction] = []
         for i, w in enumerate(windows):
-            now = self._horizon_risk(
-                w, w.physical_state(), horizon_steps=0, exo_carried=False)
+            if not w.ok:
+                out.append(self._unjudged(w, elapsed_ms))
+                continue
+            now = self._horizon_risk(w, w.physical_state(), horizon_steps=0,
+                                     exo_carried=False)
             fcs: List[HorizonRisk] = []
             for hi, steps in enumerate(self.horizons):
-                vectors = forecast_ms[i, : w.num_runways, hi, :]   # (R, 2)
-                winds = decompose_wind_vectors(vectors, w.headings)
+                winds = decompose_wind_vectors(fc_ms[i, : w.num_runways, hi, :], w.headings)
                 state = w.physical_state(winds, horizon_steps=steps, carried_exo=True)
                 fcs.append(self._horizon_risk(w, state, horizon_steps=steps,
                                               exo_carried=True))
             out.append(Prediction(probabilities=[float(probs[i][0]), float(probs[i][1])],
                                   now=now, forecast=fcs, latency_ms=elapsed_ms))
         return out
+
+    def _unjudged(self, w: Window, latency_ms: float) -> Prediction:
+        """输入体检未通过时的结果：**明确弃判**，不猜。"""
+        def blank(steps: int) -> HorizonRisk:
+            return HorizonRisk(
+                horizon_steps=steps, minutes=steps * self.step_minutes,
+                winds=[], level=-1, reasons=list(w.risk_reasons),
+                attribution=[], exo_carried=steps > 0)
+        return Prediction(probabilities=[float("nan")] * 2, now=blank(0),
+                          forecast=[blank(s) for s in self.horizons],
+                          latency_ms=latency_ms, data_ok=False)
 
     def _to_ms(self, forecast_scaled: np.ndarray) -> np.ndarray:
         """(B, N, H, 2) 缩放空间 -> m/s。"""

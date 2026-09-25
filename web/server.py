@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import mimetypes
 import os
 import posixpath
@@ -40,6 +41,26 @@ MAX_BODY_LEN = 64 * 1024
 SSE_KEEPALIVE_S = 15.0
 #: action -> 是否合法
 LIVE_ACTIONS = {"start", "pause", "resume", "reset", "status"}
+
+
+def _finite(obj: Any) -> Any:
+    """递归把非有限浮点换成 None。
+
+    **必须做**。Python 的 ``json.dumps`` 默认允许 NaN / Infinity，会输出 ``NaN``
+    这种**非法 JSON 字面量**；浏览器的 ``JSON.parse`` 遇到它直接抛错。实测：一个含
+    NaN 的窗口会让该机场**所有**快照都取不到（每个快照都带 24h 序列），界面上只表现为
+    "取帧失败"，而服务端一声不吭 —— 排查成本极高。
+
+    配合 ``allow_nan=False`` 使用：万一将来有别的路径漏出 NaN，会**当场抛错**，
+    而不是悄悄发一份非法 JSON 出去。
+    """
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {k: _finite(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_finite(v) for v in obj]
+    return obj
 
 
 class DashboardHandler(BaseHTTPRequestHandler):
@@ -96,7 +117,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self.close_connection = True
 
     def _json(self, obj: Any, code: int = 200) -> None:
-        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        body = json.dumps(_finite(obj), ensure_ascii=False,
+                          allow_nan=False).encode("utf-8")
         self._send(code, body, "application/json; charset=utf-8")
 
     def _error(self, code: int, msg: str) -> None:
@@ -299,18 +321,36 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self._send(200, f.read(), ctype)
 
 
+class _DashboardServer(ThreadingHTTPServer):
+    """看板 HTTP 服务。
+
+    **Windows 上必须关掉 `allow_reuse_address`**：那里 `SO_REUSEADDR` 的语义是
+    "允许抢占"，两个进程都能成功绑定同一端口，请求随即被分给其中一个 —— 实测用户
+    就同时跑起了两个 8848，表现为界面时好时坏、数字对不上。关掉后第二次启动会直接
+    报"仅允许使用每个套接字地址一次"，而不是悄悄双开。
+    非 Windows 保留它（避免 TIME_WAIT 期间无法重启）。
+    """
+
+    allow_reuse_address = os.name != "nt"
+    daemon_threads = True
+
+
 def serve(
     state: DashboardState,
     host: str = "127.0.0.1",
     port: int = 8848,
     quiet: bool = False,
     feed: Any = None,
-) -> None:
-    """起服务并阻塞。Ctrl+C 退出。"""
+) -> int:
+    """起服务并阻塞。Ctrl+C 退出。返回进程退出码（0 正常，1 起不来）。"""
     DashboardHandler.state = state
     DashboardHandler.feed = feed
-    httpd = ThreadingHTTPServer((host, port), DashboardHandler)
-    httpd.daemon_threads = True
+    try:
+        httpd = _DashboardServer((host, port), DashboardHandler)
+    except OSError as exc:
+        print(f"  ✗ 无法绑定 {host}:{port} —— {exc}", file=sys.stderr)
+        print(f"    多半已有一个实例在跑。先关掉它，或用 --port 换一个端口。", file=sys.stderr)
+        return 1
 
     if not quiet:
         m = state.meta()
@@ -356,3 +396,4 @@ def serve(
         if feed is not None:
             feed.stop()
         httpd.server_close()
+    return 0

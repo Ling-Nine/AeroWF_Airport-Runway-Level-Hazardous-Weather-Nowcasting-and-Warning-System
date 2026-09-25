@@ -19,7 +19,10 @@
 
 from __future__ import annotations
 
+import json
 import math
+import os
+import sys
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -30,12 +33,52 @@ MAGVAR_DEG: Dict[str, float] = {}
 
 #: 跑道表：icao -> [(编号, 真方位°)...]，顺序即张量里跑道的下标顺序。
 #: ⚠ `verified=False`：方位取整到 5°，下标↔编号对应关系未按 AIP 核实。
+#: 可用 `load_runway_table()` 从 JSON 覆盖 —— 这是换机场的唯一入口。
 RUNWAY_TABLE: Dict[str, List[Tuple[str, float]]] = {
     "ZBAA": [("18L/36R", 180.0), ("18R/36L", 180.0), ("01/19", 10.0)],
     "ZBAD": [("01L/19R", 10.0), ("17L/35R", 170.0), ("17R/35L", 170.0), ("11L/29R", 110.0)],
     "ZSPD": [("16L/34R", 160.0), ("16R/34L", 160.0), ("17L/35R", 170.0), ("17R/35L", 170.0)],
     "ZSSS": [("18L/36R", 180.0), ("18R/36L", 180.0)],
 }
+
+
+def load_runway_table(path: str) -> None:
+    """用 JSON 覆盖模块级的跑道表与磁差表。
+
+        {
+          "magvar_deg": {"ZBAA": -6.0},
+          "runways": {"ZBAA": [["18L/36R", 180.0], ["18R/36L", 180.0], ["01/19", 10.0]]}
+        }
+
+    `runways` 里每个机场的**顺序就是张量里跑道的下标顺序**，条数必须与数据的跑道数一致；
+    不一致时 `headings_for_icao` 返回 None（界面显示"缺方位角"），而**不是**按错的编号算侧风。
+    """
+    global RUNWAY_TABLE, MAGVAR_DEG
+    with open(path, "r", encoding="utf-8") as fh:
+        raw = json.load(fh)
+    table = raw.get("runways") or {}
+    if not table:
+        raise KeyError(f"{path} 里没有 'runways' 段")
+    RUNWAY_TABLE = {str(k).upper(): [(str(d), float(h)) for d, h in v]
+                    for k, v in table.items()}
+    MAGVAR_DEG = {str(k).upper(): float(v)
+                  for k, v in (raw.get("magvar_deg") or {}).items()}
+    print(f"[runways] 已从 {path} 覆盖跑道表："
+          + " ".join(f"{k}({len(v)})" for k, v in sorted(RUNWAY_TABLE.items())),
+          file=sys.stderr)      # stderr：stdout 留给 --meta-only 的纯 JSON，保证可管道
+
+
+def save_runway_table(path: str) -> None:
+    """把当前表落成 JSON，供按 AIP 核实后修改（`verified` 目前一律 false）。"""
+    directory = os.path.dirname(os.path.abspath(path))
+    os.makedirs(directory, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump({
+            "magvar_deg": dict(MAGVAR_DEG),
+            "_note": "顺序即张量内跑道下标；条数必须与数据的 num_runways 一致。"
+                     "方位当前为 5° 取整的假定值，未按 AIP 核实；磁差默认 0。",
+            "runways": {k: [[d, h] for d, h in v] for k, v in RUNWAY_TABLE.items()},
+        }, fh, ensure_ascii=False, indent=2)
 
 
 @dataclass(frozen=True)
@@ -170,5 +213,5 @@ def runway_wind_series(
 __all__ = [
     "MAGVAR_DEG", "RUNWAY_TABLE", "RunwayHeading", "RunwayWind",
     "headings_for_icao", "decompose_runways", "decompose_wind_vectors",
-    "runway_wind_series",
+    "runway_wind_series", "load_runway_table", "save_runway_table",
 ]

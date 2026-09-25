@@ -1,0 +1,14 @@
+{
+  "vis_restricted_mi": 3.1,
+  "vis_danger_mi": 0.93,
+  "ceiling_restricted_ft": 1500.0,
+  "ceiling_danger_ft": 500.0,
+  "crosswind_restricted_ms": 7.7,
+  "crosswind_danger_ms": 12.9,
+  "wind_restricted_ms": 15.0,
+  "wind_danger_ms": 25.0,
+  "cavok_skips_vis_ceiling": true,
+  "gust_at_least_restricted": true,
+  "adverse_hint_p": 0.15,
+  "version": "v0 占位值"
+}

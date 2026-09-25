@@ -18,6 +18,12 @@
   --rule:  #FF9A3C;   /* 规则阈值 */
   --const: #8B98A5;   /* 外部常量 */
 
+  /* 天气现象的专用色 —— **刻意避开红/黄/绿三档**：那三档表示"运行限制的严重度"，
+     而天气现象只回答"现在是什么天气"，两者不是同一个轴。用它自己的两个色，
+     就不会被读成"绿灯=没事"（旧版正是拿 --normal 的绿当"无不利天气"，造成两边看着矛盾）。 */
+  --metar-ok:  #6FD3F2;   /* 天气良好：浅蓝 */
+  --metar-bad: #FF8A3D;   /* 有天气现象 / 现象不明：橙 */
+
   --mono: ui-monospace, "Cascadia Mono", Consolas, "DejaVu Sans Mono", monospace;
   --sans: "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", system-ui, sans-serif;
 }
@@ -206,6 +212,8 @@ html, body {
 .dual-head { font-size: 11px; color: var(--muted); }
 .dual-val  { font-size: 22px; font-weight: 700; margin-top: 2px; }
 .dual-note { font-size: 10px; color: var(--muted); margin-top: 2px; }
+/* 天气现象可能是"天气现象不明"这种较长的词，字号略小并允许换行 */
+#dual-phenomenon { font-size: 19px; line-height: 1.2; }
 
 .verdict {
   margin-top: 8px;
@@ -271,12 +279,16 @@ html, body {
   font-family: var(--mono); font-size: 12px; color: var(--muted);
 }
 .rw-cell b { color: var(--text); font-weight: 600; }
-.rw-cell .cx b { color: var(--phys); }
+.rw-cell .rw-cx b { color: var(--phys); }
 .rw-cell.warn { border-left-color: var(--restricted); }
-.rw-cell.warn .cx b { color: var(--restricted); }
 .rw-cell.over { border-left-color: var(--danger); background: #1B1113; }
-.rw-cell.over .cx b { color: var(--danger); }
 .rw-cell.dim { color: var(--muted); }
+/* 侧风与风速**各自**越限时单独染色：两者可以一个越限、另一个正常
+   （实测 30 m/s 顶风只对应 5.2 m/s 侧风）。 */
+.rw-cell .rw-cx.cx-warn b,
+.rw-cell .rw-wd.wd-warn b { color: var(--restricted); }
+.rw-cell .rw-cx.cx-over b,
+.rw-cell .rw-wd.wd-over b { color: var(--danger); }
 .rw-cell .d { font-size: 10px; margin-left: 3px; }
 .rw-cell .d.up { color: var(--danger); }     /* 侧风变大 = 向坏 */
 .rw-cell .d.dn { color: var(--normal); }
@@ -507,3 +519,19 @@ code {
   padding: 0 4px;
   color: var(--phys);
 }
+
+/* 输入体检未通过的全宽警示条 —— 固定在最上方，不参与网格，不可被忽略 */
+#data-warn {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 200;
+  background: #3a1214;
+  border-bottom: 2px solid var(--danger);
+  color: #FFD9DA;
+  padding: 7px 14px;
+  font-size: 12px;
+  line-height: 1.5;
+}
+#data-warn b { color: #fff; }

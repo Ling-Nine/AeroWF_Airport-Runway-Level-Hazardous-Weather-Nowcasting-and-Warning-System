@@ -31,10 +31,11 @@ from typing import Any, Dict, List, Optional
 
 import numpy as np
 
-from model.adapter import ChannelMinMax, NpyWindowSource, Window
+from model.adapter import (GOOD_WEATHER_ID, ChannelMinMax, NpyWindowSource, Window)
 from model.predict import HorizonRisk, Prediction, TorchPredictor
-from model.risk import (LEVEL_ACTION, RISK_DANGER, RISK_LEVELS, RISK_NORMAL,
-                        RISK_RESTRICTED, RiskThresholds)
+from model.risk import (GOOD_WEATHER_LABEL, LEVEL_ACTION, RISK_DANGER, RISK_LEVELS,
+                        RISK_NORMAL, RISK_RESTRICTED, UNKNOWN_PHENOMENON_LABEL,
+                        RiskThresholds, phenomenon_label)
 from model.runway import headings_for_icao, runway_wind_series
 
 #: 等级 -> Web 十六进制色
@@ -55,6 +56,15 @@ GAP_THRESHOLD_MIN = 30
 
 #: 权重默认位置
 DEFAULT_WEIGHTS = os.path.join("model", "airfm", "weights")
+
+
+def _level_name(level: int) -> str:
+    """等级名。
+
+    ⚠ 必须挡住负数：`RISK_LEVELS[-1]` 在 Python 里是**负索引**，会取到最后一个元素
+    "危险" —— 那会把「数据异常、未判级」显示成「危险」，恰好是最坏的方向。
+    """
+    return RISK_LEVELS[level] if 0 <= int(level) < len(RISK_LEVELS) else "未标注"
 
 
 def _f(v: Any, nd: int = 3) -> Optional[float]:
@@ -264,16 +274,21 @@ class DashboardState:
             "bench": self._bench(),
             "runways": {icao: self._designators(icao) for icao in self.airports()},
             "caveats": [
-                "**规则口径**答的是「是否越过运行限制」，**模型口径**答的是「METAR 天气是否属不利类别」"
-                " —— 两者回答不同问题，不一致是正常的，不是可信度证据。",
+                "**运行限制**答的是「是否越过运行限制」（侧风/风速/能见度/云高，物理阈值，"
+                "三档）；**天气现象**答的是「现在是什么天气」，**取自 METAR 实测报文**"
+                "（雨/雾/霾…），不是模型预测。两者回答不同问题，不一致是正常的。",
+                "天气现象名来自 METAR 报文；分类头（二分类）只当**旁证**：METAR 报良好而"
+                "不利迹象偏高时显示「天气现象不明」，不猜现象名。",
                 "模型输出为**机场级**（分类头把 N 条跑道聚合成一个机场表示）；跑道级细节全部来自**物理计算**。",
                 "风场预报是**残差在 persistence 之上**：T+1 与「沿用上一观测」打平，"
                 "T+4/T+8 有约 20% 正技巧（离线验证值，见模型面板）。",
                 "预报时程的**能见度 / 云高沿用当前观测**（模型不预报它们），界面对此逐项标注。",
                 "RiskThresholds 为**占位值**，上生产前须替换为机场实际运行标准并留存依据。",
                 "跑道方位角磁差为 0，跑道下标与编号的对应关系为**假定值**，未按 AIP 核实。",
-                "**传感器缺测插补不可用**：实测输给 forward-fill 12~14 倍，故本服务不提供插补，"
-                "缺测一律显式标注而不是补数。",
+                "**插补不可用，故本服务不做插补**（实测输给 forward-fill 12~14 倍）。"
+                "已发布数据实测**没有缺测**（1,372,800 个值里 0 个 NaN/Inf、0 个整步全零），"
+                "所以本服务做的是**输入体检 + 拒绝判级**：形状 / 非有限值 / 跑道数越界 / METAR 无法反算，"
+                "任一不通过就显示「未标注」并在顶部闪红条，而不是给一个看起来正常的等级。",
                 "分类口径的**置信区间比 n 显示的窄得多**：发布数据的相邻窗口重叠 **95/96 步**"
                 "（实测 `r[1][:-1] == r[0][1:]` 逐元素完全相等），target 只差 15 分钟，"
                 "故**有效独立样本 ≈ n/96**。配对类的技巧比较不受影响，但 n 不能当独立样本去算置信区间。",
@@ -449,6 +464,8 @@ class DashboardState:
             "forecast_target": str(np.datetime64(w.timestamp) + np.timedelta64(96 * 15, "m"))[:16],
             "num_runways": w.num_runways, "gap_min": gap_min, "contiguous": contiguous,
             "prev_index": prev_index, "next_index": next_index, "mode": "replay",
+            # 输入体检结果：ok=False 时界面必须显式警示，且此时模型未参与
+            "data_quality": dict(w.data_quality or {"ok": True, "issues": []}),
             "source": "AWOS 跑道观测（96 步 × 15 min = 24 h）+ METAR 例行报告",
         }
         return {
@@ -458,7 +475,6 @@ class DashboardState:
             "forecast": self._forecast_rows(w, pred),
             "attribution": self._attribution_items(pred.now),
             "history": self._history(w),
-            "model": self._model_block(pred),
         }
 
     @staticmethod
@@ -471,24 +487,17 @@ class DashboardState:
             return {"start": "", "end": ""}
 
     def _decision(self, w: Window, pred: Prediction) -> Dict[str, Any]:
-        """决策层：规则口径（三档）+ 模型口径（二值概率），**并列而非互证**。"""
+        """决策层：运行限制（规则口径·三档）+ 天气现象（METAR 实况），**并列而非互证**。"""
         now = pred.now
         return {
             "rule": {
                 "level": int(now.level),
-                "name": RISK_LEVELS[now.level],
+                "name": _level_name(now.level),
                 "reasons": list(now.reasons),
                 "source": "物理阈值（侧风/风速/能见度/云高）",
                 "question": "是否越过运行限制",
             },
-            "model": {
-                "p_adverse": _f(pred.p_adverse, 4),
-                "p_good": _f(pred.probabilities[0], 4),
-                "flag": pred.model_flag,
-                "confidence": _f(pred.confidence, 4),
-                "source": "risk.pth 分类头（机场级，二分类）",
-                "question": "METAR 天气是否属不利类别",
-            },
+            "phenomenon": self._phenomenon(w, pred),
             "action": LEVEL_ACTION.get(now.level, ""),
             "weather": {
                 "weather_code_id": w.exo_categorical.get("weather_code_id"),
@@ -501,11 +510,47 @@ class DashboardState:
             },
         }
 
-    def _model_block(self, pred: Prediction) -> Dict[str, Any]:
+    def _phenomenon(self, w: Window, pred: Prediction) -> Dict[str, Any]:
+        """天气现象的展示对象 —— **面向值班人员，不出现术语**。
+
+        现象名取自 **METAR 报文里的天气码**（实测报告），不是模型预测：分类头是二分的，
+        本来就分不出雨 / 雾 / 霾，硬让它猜等于编。分类头只当一条**旁证** ——
+        METAR 报良好而不利迹象偏高时改说「天气现象不明」，不猜一个现象名。
+
+        三态：
+            normal   METAR 报良好且无不利迹象              -> 浅蓝
+            adverse  METAR 报了具体现象（已翻成中文）        -> 橙
+            unknown  报良好但另有不利迹象 / 天气码翻译不出     -> 橙（不明时不给安全色）
+        """
+        th = self.thresholds
+        vocab = self.source.weather_vocab
+        code = w.exo_categorical.get("weather_code_id")
+        abbrev = vocab.get(int(code)) if code is not None else None
+        p = pred.p_adverse
+        code_says_good = (code is not None and int(code) == GOOD_WEATHER_ID)
+
+        if not pred.data_ok:
+            state, label = "unknown", UNKNOWN_PHENOMENON_LABEL
+            note = "本帧数据异常，未判天气"
+        elif not code_says_good and abbrev is not None:
+            state, label = "adverse", phenomenon_label(code, vocab)
+            note = f"METAR 报 {abbrev}"
+        elif not code_says_good:
+            # 天气码不在词表里：翻译不出来就说"不明"并带上原始码，不猜
+            state, label = "unknown", phenomenon_label(code, vocab)
+            note = f"天气码 {code} 不在词表内"
+        elif p >= th.adverse_hint_p:
+            state, label = "unknown", UNKNOWN_PHENOMENON_LABEL
+            note = f"METAR 报良好，另有不利迹象 {p:.2f}"
+        else:
+            state, label = "normal", GOOD_WEATHER_LABEL
+            note = "METAR 报良好"
+
         return {
-            "p_adverse": _f(pred.p_adverse, 4),
-            "flag": pred.model_flag,
-            "probs": [_f(p, 4) for p in pred.probabilities],
+            "state": state, "label": label, "note": note,
+            "code": None if code is None else int(code), "abbrev": abbrev,
+            "p_adverse": _f(p, 3), "p_hint": _f(th.adverse_hint_p, 2),
+            "is_good_code": bool(code_says_good),
         }
 
     @staticmethod
@@ -519,44 +564,59 @@ class DashboardState:
             "verified": bool(rw.verified),
         }
 
-    def _runway_rows(self, w: Window, now: HorizonRisk) -> List[Dict[str, Any]]:
+    def _exceedance(self, rw: Any) -> Dict[str, Any]:
+        """一条跑道的越限判定 —— **侧风与风速各自判定，再合并成一个格状态**。
+
+        曾经只看侧风。风与跑道近乎对齐时侧风很小，于是 30 m/s 的顶风在跑道格上
+        毫无标记（实测过这一帧：18L/36R 风 30.0、侧风仅 5.2 → 格子无警示），
+        而风速其实早已超过危险阈值。危害里"大风"与"侧风"是两回事，都要看。
+
+        `over_restricted` / `over_danger` 是合并后的结果，供格子着色使用；
+        各自的子标志用来在 tooltip 里说清**是哪一项**越的限。
+        """
         th = self.thresholds
+        cw, wd = rw.abs_crosswind, rw.wind_speed
+        out = {
+            "crosswind_ratio": _f(rw.crosswind_ratio(th.crosswind_restricted_ms), 3),
+            "wind_ratio": _f(wd / th.wind_restricted_ms if wd is not None else None, 3),
+            "over_restricted_crosswind": bool(
+                cw is not None and cw >= th.crosswind_restricted_ms),
+            "over_danger_crosswind": bool(
+                cw is not None and cw >= th.crosswind_danger_ms),
+            "over_restricted_wind": bool(
+                wd is not None and wd >= th.wind_restricted_ms),
+            "over_danger_wind": bool(wd is not None and wd >= th.wind_danger_ms),
+            "threshold_restricted": _f(th.crosswind_restricted_ms, 1),
+            "threshold_danger": _f(th.crosswind_danger_ms, 1),
+            "threshold_wind_restricted": _f(th.wind_restricted_ms, 1),
+            "threshold_wind_danger": _f(th.wind_danger_ms, 1),
+        }
+        out["over_restricted"] = (out["over_restricted_crosswind"]
+                                  or out["over_restricted_wind"])
+        out["over_danger"] = out["over_danger_crosswind"] or out["over_danger_wind"]
+        return out
+
+    def _runway_rows(self, w: Window, now: HorizonRisk) -> List[Dict[str, Any]]:
         rows = []
         for rw in now.winds:
-            ratio = rw.crosswind_ratio(th.crosswind_restricted_ms)
             d = self._rw_dict(rw)
-            d.update({
-                "crosswind_ratio": _f(ratio, 3),
-                "over_restricted": bool(ratio is not None and ratio >= 1.0),
-                "over_danger": bool(rw.abs_crosswind is not None
-                                    and rw.abs_crosswind >= th.crosswind_danger_ms),
-                "threshold_restricted": _f(th.crosswind_restricted_ms, 1),
-                "threshold_danger": _f(th.crosswind_danger_ms, 1),
-                "source": "物理计算（wind_x/wind_y 分解到跑道坐标系）",
-            })
+            d.update(self._exceedance(rw))
+            d["source"] = "物理计算（wind_x/wind_y 分解到跑道坐标系）"
             rows.append(d)
         return rows
 
     def _forecast_rows(self, w: Window, pred: Prediction) -> Dict[str, Any]:
         """预报面板的数据：每个时程、每条跑道的风况 + 判级 + 归因。"""
-        th = self.thresholds
         horizons = []
         for hz in pred.forecast:
             rows = []
             for rw in hz.winds:
-                ratio = rw.crosswind_ratio(th.crosswind_restricted_ms)
                 d = self._rw_dict(rw)
-                d.update({
-                    "crosswind_ratio": _f(ratio, 3),
-                    "over_restricted": bool(ratio is not None and ratio >= 1.0),
-                    "over_danger": bool(rw.abs_crosswind is not None
-                                        and rw.abs_crosswind >= th.crosswind_danger_ms),
-                    "headwind_change": None,
-                })
+                d.update(self._exceedance(rw))   # 与「此刻」用同一套侧风+风速判定
                 rows.append(d)
             horizons.append({
                 "horizon_steps": hz.horizon_steps, "minutes": hz.minutes,
-                "label": hz.label, "level": hz.level, "level_name": RISK_LEVELS[hz.level],
+                "label": hz.label, "level": hz.level, "level_name": _level_name(hz.level),
                 "reasons": list(hz.reasons), "runways": rows,
                 "exo_carried": bool(hz.exo_carried),
                 "attribution": [self._attr_dict(a) for a in hz.attribution],
@@ -598,13 +658,19 @@ class DashboardState:
         num = w.num_runways
         speeds, crosses = runway_wind_series(w.runway_raw, num, w.headings)
         th = self.thresholds
-        refs = self._frames.get(w.icao) or []
+        # 这里曾有两个字段 `current_pos` / `total`：前端一次都没用过（grep 0 次），
+        # 而且 `current_pos` 是**错的** —— 它拿 w.index（数据源内全局序号）去比
+        # refs[].index（机场内序号），ZBAA 之后的机场恒失配、恒返回 0。直接删掉，
+        # 不留"看起来有值但其实是错的"字段。
         return {
             "series": {
                 "n": w.window_size, "step_min": 15,
                 "start": self._bounds(w)["start"], "end": self._bounds(w)["end"],
-                "wind_speed": [round(float(x), 2) for x in speeds],
-                "crosswind": [round(float(x), 2) for x in crosses],
+                # 用 _f() 而不是裸 round：坏数据（NaN/Inf）必须变成 null，
+                # 否则 json.dumps 会输出非法的 `NaN` 字面量，浏览器 JSON.parse 直接抛错 ——
+                # 表现为"该机场整页取帧失败"，而服务端一声不吭。
+                "wind_speed": [_f(x, 2) for x in speeds],
+                "crosswind": [_f(x, 2) for x in crosses],
                 "source": "窗口内 96 个真实时间步（runway_raw → 跑道坐标系分解，逐跑道取最严）",
             },
             "thresholds": {
@@ -617,8 +683,6 @@ class DashboardState:
                 "ceiling_restricted": _f(th.ceiling_restricted_ft, 0),
                 "ceiling_danger": _f(th.ceiling_danger_ft, 0),
             },
-            "current_pos": next((k for k, r in enumerate(refs) if r.index == w.index), 0),
-            "total": len(refs),
         }
 
 

@@ -147,6 +147,9 @@ class LiveFeed:
                 "initial_pos": self._initial_pos,
                 "total_frames": len(self.state.frames(self.icao)) if self.icao else 0,
                 "subscribers": len(self._subs),
+                # SSE 队列满时丢的是**最旧帧**。丢了多少必须可见 —— 否则慢客户端
+                # 会以为自己看到的是全部。此前 dropped 只自增、从不外传。
+                "dropped": sum(s.dropped for s in self._subs),
                 "uptime_s": round(time.time() - self._started_at, 1) if self._started_at else 0.0,
                 "compute_ms": {
                     "last": round(cm[-1], 1) if cm else None,

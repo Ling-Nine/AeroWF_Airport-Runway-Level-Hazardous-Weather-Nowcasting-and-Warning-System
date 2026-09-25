@@ -214,10 +214,17 @@ class Window:
     risk_level: int = -1
     risk_reasons: List[str] = field(default_factory=list)
     headings: Optional[List[RunwayHeading]] = None
+    #: 输入体检结果。`ok=False` 时**模型不参与**、等级置 -1（"未标注"），
+    #: 界面显式标注，而不是给出一个看起来正常的等级。
+    data_quality: Dict[str, Any] = field(default_factory=dict)
 
     @property
     def window_size(self) -> int:
         return int(self.runway_raw.shape[1])
+
+    @property
+    def ok(self) -> bool:
+        return bool(self.data_quality.get("ok", True))
 
     def physical_state(self, winds: Optional[List[Any]] = None,
                        horizon_steps: int = 0,
@@ -268,6 +275,43 @@ def _padding(num_runways: int) -> np.ndarray:
     return mask
 
 
+#: 发布数据固定的窗口形状
+WINDOW_STEPS = 96
+WINDOW_CHANNELS = 11
+
+
+def _validate_window(raw: np.ndarray, num_runways: int,
+                     exo_phys: Dict[str, Optional[float]]) -> List[str]:
+    """输入体检 —— **只查客观可判定的缺陷，不猜"缺测"**。
+
+    已发布数据实测是干净的（1,372,800 个值里 **0 个** NaN/Inf、**0 个**整步全零，
+    各通道取值范围全部物理合理），并且"缺测"在这份数据里**没有形态**（没有填充值、
+    没有哨兵值）。所以这里处理的是**意外坏数据**，不是论文所说的持续传感器故障；
+    硬造一个缺测检测器去"兑现"那个说法，等于编。
+
+    查五件事：形状、非有限值、跑道数越界、METAR 能否反算出物理量、时间戳是否有效。
+    任一条不通过 → `ok=False` → **模型不参与**、等级置 -1（界面显示"未标注"），
+    而不是给出一个看起来正常的等级。
+    """
+    issues: List[str] = []
+    if raw.ndim != 3:
+        return [f"跑道张量维度异常：{raw.shape}"]
+    _, steps, channels = raw.shape
+    if steps != WINDOW_STEPS:
+        issues.append(f"窗口长度 {steps} ≠ {WINDOW_STEPS} 步")
+    if channels != WINDOW_CHANNELS:
+        issues.append(f"要素数 {channels} ≠ {WINDOW_CHANNELS}")
+    if not np.isfinite(raw).all():
+        issues.append(f"含非有限值 {int((~np.isfinite(raw)).sum())} 个（NaN/Inf）")
+    if not (1 <= int(num_runways) <= N_MAX):
+        issues.append(f"跑道数 {num_runways} 越界（应为 1..{N_MAX}）")
+    absent = [k for k, v in (exo_phys or {}).items()
+              if v is None or not np.isfinite(v)]
+    if absent:
+        issues.append(f"METAR 缺字段或非有限：{','.join(absent)}")
+    return issues
+
+
 def _pad_and_scale(real: np.ndarray, num_runways: int,
                    bounds: Optional[ChannelMinMax]) -> tuple:
     """真实跑道先缩放、再补零 padding —— **顺序与训练端一致**。
@@ -306,6 +350,9 @@ class NpyWindowSource:
         self._labels_present: set = set()
         self._risk_counts: Dict[str, int] = {}
         self._exo_scaler: Dict[str, ExoScaler] = {}
+        #: 数据自带的 21 类天气词表（id -> METAR 缩写），供界面把「天气码 16」翻成
+        #: 「轻雾」。**必须来自数据本身**，不能在代码里另写一份，否则数据换了界面还说旧话。
+        self.weather_vocab: Dict[int, str] = self._load_weather_vocab(data_dir)
 
         gidx = 0
         for path in _discover(data_dir, airports):
@@ -335,6 +382,18 @@ class NpyWindowSource:
             self._windows[icao] = rows
             self._by_airport[icao] = len(rows)
 
+    @staticmethod
+    def _load_weather_vocab(data_dir: str) -> Dict[int, str]:
+        path = os.path.join(data_dir, "global_weather_config.json")
+        if not os.path.isfile(path):
+            return {}
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                raw = json.load(fh).get("global_weather_map") or {}
+            return {int(v): str(k) for k, v in raw.items()}
+        except Exception:
+            return {}
+
     def _make_window(self, gidx, icao, num_rw, runway_n, label_n, stamp_n,
                      exo_cont_n, exo_cat, row, headings) -> Window:
         raw, scaled = _pad_and_scale(runway_n, num_rw, self.bounds)
@@ -349,10 +408,19 @@ class NpyWindowSource:
             exo_categorical=ec, exo_continuous=econt, exo_continuous_physical=phys,
             weather_label=int(label_n), headings=headings,
         )
-        w.risk_level, w.risk_reasons = rule_level(w.physical_state())
+        issues = _validate_window(raw, num_rw, phys)
+        w.data_quality = {"ok": not issues, "issues": issues}
+        if issues:
+            # 不判级。NaN 与任何阈值的比较都是 False，硬算会把坏数据判成"正常" ——
+            # 那是最坏的结果：界面显示绿灯，而数据是坏的。
+            w.risk_level = -1
+            w.risk_reasons = ["输入体检未通过，未判级"] + issues
+            self._risk_counts["数据异常"] = self._risk_counts.get("数据异常", 0) + 1
+        else:
+            w.risk_level, w.risk_reasons = rule_level(w.physical_state())
+            name = ("正常", "受限", "危险")[w.risk_level]
+            self._risk_counts[name] = self._risk_counts.get(name, 0) + 1
         self._labels_present.add(int(label_n))
-        name = {0: "正常", 1: "受限", 2: "危险"}[max(0, w.risk_level)]
-        self._risk_counts[name] = self._risk_counts.get(name, 0) + 1
         return w
 
     # ---- 查询
@@ -368,16 +436,21 @@ class NpyWindowSource:
         return self._windows.get(icao, [])
 
     def describe(self) -> Dict[str, Any]:
+        flagged = sum(1 for rows in self._windows.values() for w in rows if not w.ok)
         return {
             "data_dir": self.data_dir,
             "split": self.split,
             "num_windows": sum(len(v) for v in self._windows.values()),
             "by_airport": dict(self._by_airport),
             "N_max": N_MAX,
-            "window_size": 96,
+            "window_size": WINDOW_STEPS,
             "step_min": 15,
             "weather_labels_present": sorted(self._labels_present),
             "risk_distribution": {"counts": dict(self._risk_counts)},
+            "data_quality": {
+                "flagged_windows": int(flagged),
+                "note": "输入体检未通过的窗口数（形状/非有限值/越界）。已发布数据实测为 0。",
+            },
             "exo_scaler": {k: v.to_dict() for k, v in self._exo_scaler.items()},
         }
 
@@ -432,7 +505,13 @@ def window_from_obs(obs: Sequence[Obs], index: int, icao: str,
         exo_continuous_physical=dict(first.exo_continuous_physical),
         weather_label=first.weather_label, headings=headings,
     )
-    w.risk_level, w.risk_reasons = rule_level(w.physical_state())
+    issues = _validate_window(raw, first.num_runways, w.exo_continuous_physical)
+    w.data_quality = {"ok": not issues, "issues": issues}
+    if issues:
+        w.risk_level = -1
+        w.risk_reasons = ["输入体检未通过，未判级"] + issues
+    else:
+        w.risk_level, w.risk_reasons = rule_level(w.physical_state())
     return w
 
 

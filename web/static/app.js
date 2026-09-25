@@ -53,6 +53,16 @@ function levelColor(level) {
 function levelIcon(level) {
   return (S.meta && S.meta.level_icon[String(level)]) || '?';
 }
+/** 天气现象的专用色 —— **与红/黄/绿三档分开**。
+ *
+ * 那三档表示"运行限制的严重度"，天气现象只回答"现在是什么天气"，是另一个轴。
+ * 旧版拿 --normal 的绿表示"无不利天气"，结果旁边一栏红着、这栏绿着，读起来像矛盾。
+ * 用独立的浅蓝/橙，就不存在"绿灯=没事"的误读。
+ */
+const PH_HEX = { normal: '#6FD3F2', bad: '#FF8A3D' };
+function phColor(state) {
+  return state === 'normal' ? PH_HEX.normal : PH_HEX.bad;
+}
 /** 图表绘制宽度。
  *
  * **必须量当前容器，不能复用上一张 svg 的 viewBox 宽度。** 早期实现优先取已有 svg 的
@@ -360,11 +370,10 @@ function enterLive(icao) {
     S.snap = snap;
     S.liveSnaps.push({
       timestamp: snap.frame.timestamp,
-      // 模型是二分类：用 0/1 映射到「正常/受限」两色，不假装三档
-      model: (snap.decision.model.p_adverse ?? 0) >= 0.5 ? 1 : 0,
+      // 下排画的是**天气现象**（取自 METAR），用自己的浅蓝/橙色，不套红黄绿
+      ph: (snap.decision.phenomenon || {}).state || 'unknown',
       rule: snap.decision.rule.level,
       gap: (snap.stream || {}).gap_min || 0,
-      flag: snap.decision.model.flag,
     });
     if (S.liveSnaps.length > 400) S.liveSnaps.shift();
     renderAll(true);
@@ -463,6 +472,8 @@ function renderLiveInfo() {
     `<span class="live-tag${trueFlow ? ' true' : ''}">${trueFlow ? '1:1 真实 15 分钟节奏' : '历史回放 · 调度压缩'}</span>
      <span class="li">观测源 <b>真实采样帧</b></span>
      <span class="li">缓冲 <b>${st.buffered ?? 0}/${st.seq_len ?? 96}</b> 步</span>
+     ${(f.dropped ? `<span class="li" style="color:var(--danger)">⚠ 已丢帧 <b>${f.dropped}</b>` +
+       `（客户端消费过慢）</span>` : '')}
      <span class="li">已推观测 <b>${st.steps_pushed ?? 0}</b> 条</span>
      <span class="li">本帧推理 <b>${cm === null || cm === undefined ? '—' : cm + ' ms'}</b></span>
      <span class="li">节奏 <b>${esc(label)}</b></span>
@@ -504,7 +515,7 @@ function renderLiveTimeline() {
     s += `<circle cx="${x(i).toFixed(1)}" cy="${laneY}" r="${last ? 6 : 3.5}" ` +
       `fill="${levelColor(f.rule)}" opacity="${last ? 1 : 0.7}" stroke="${last ? '#E6EDF3' : 'none'}" stroke-width="1.5"/>`;
     s += `<circle cx="${x(i).toFixed(1)}" cy="${laneY + 11}" r="${last ? 4.5 : 2.5}" ` +
-      `fill="${levelColor(f.model)}" opacity="${last ? 1 : 0.55}"/>`;
+      `fill="${phColor(f.ph)}" opacity="${last ? 1 : 0.55}"/>`;
   }
 
   // 最后一条到达线的标记
@@ -512,14 +523,14 @@ function renderLiveTimeline() {
   s += `<polygon points="${x(n - 1) - 7},${padT - 6} ${x(n - 1) + 7},${padT - 6} ${x(n - 1)},${padT + 2}" fill="#3B9DFF"/>`;
   s += `<text x="${x(n - 1)}" y="${H - 4}" text-anchor="middle" fill="#E6EDF3" font-size="10">${esc(cur.timestamp)}</text>`;
   s += `<text x="${padL}" y="${H - 4}" fill="#8B98A5" font-size="10">${esc(snaps[0].timestamp)}</text>`;
-  s += `<text x="${padL}" y="${padT - 10}" fill="#8B98A5" font-size="10">上排 = 规则口径　下排 = 模型口径　共 ${n} 帧（按到达顺序等距）</text>`;
+  s += `<text x="${padL}" y="${padT - 10}" fill="#8B98A5" font-size="10">上排 = 运行限制　下排 = 天气现象　共 ${n} 帧（按到达顺序等距）</text>`;
   s += `</svg>`;
   host.innerHTML = s;
 
   attachTip(host.querySelector('svg'),
     `<span class="t-src">实时流时间轴</span><br>` +
     `横轴是<b>到达顺序</b>，不是等距时间 —— 因为两次观测的真实间隔并不均匀。<br>` +
-    `上排圆点 = 规则口径等级，下排 = 模型口径等级，颜色同图例。<br>` +
+    `上排圆点 = 运行限制等级（红黄绿三档），下排 = 天气现象（浅蓝=良好 / 橙=有现象或不明）。<br>` +
     `顶栏的"观测间隔 N min"给出每次到达的真实间隔。`);
 }
 
@@ -555,14 +566,17 @@ function renderTopbar() {
   $('chip-rule').textContent = `规则 ${S.meta.risk_levels[rl] ?? '—'}`;
   $('chip-rule').className = 'chip on';
 
-  const mv = S.snap.decision.model || {};
-  const pa = mv.p_adverse;
-  $('chip-model').textContent = `模型 P(不利) ${pa === null || pa === undefined ? '—' : num(pa, 3)}`;
-  $('chip-model').className = 'chip ' + ((pa ?? 0) >= 0.5 ? 'warn' : 'on');
+  const ph = S.snap.decision.phenomenon || {};
+  // 只放现象名，不再加"天气"前缀 —— 名字本身已经带了（"天气良好"/"天气现象不明"），
+  // 否则会显示成"天气 天气良好"。
+  $('chip-model').textContent = ph.label || '—';
+  // 用天气现象自己的色（浅蓝/橙），**不套红黄绿** —— 那是运行限制的轴
+  $('chip-model').style.color = phColor(ph.state);
+  $('chip-model').className = 'chip on';
   $('chip-model').setAttribute('data-tip',
-    `模型口径答「<b>METAR 天气是否属不利类别</b>」—— 二分类概率（&lt;GOOD_WX&gt; vs 其余）。<br>` +
-    `它与左边规则口径答的「<b>是否越过运行限制</b>」<b>不是同一个问题</b>，` +
-    `两者不一致属正常，不能当可信度证据。`);
+    `取自 <b>METAR 实测报文</b>${ph.note ? '：' + esc(ph.note) : ''}。<br>` +
+    `它回答「<b>现在是什么天气</b>」，与左边的「<b>是否越过运行限制</b>」<b>不是同一个问题</b>，` +
+    `两者不一致属正常。`);
 
   const c = $('chip-contig');
   const gap = S.mode === 'live' ? ((S.snap.stream || {}).gap_min ?? 0) : f.gap_min;
@@ -606,8 +620,27 @@ function safeRender(name, fn) {
   try { fn(); } catch (err) { console.error(`[render] ${name} 失败:`, err); }
 }
 
+/** 输入体检警示条 —— 数据坏了就必须显眼。
+ *
+ * 判级在服务端被**跳过**（等级置 -1「未标注」），这里让它在界面上不可忽略。
+ * 之前抽屉里写着「缺测一律显式标注」，而代码里既没有缺测检测、也没有任何警示 ——
+ * 这条是承诺与实现不符，比功能弱更严重。
+ */
+function renderDataWarning() {
+  const el = $('data-warn');
+  if (!el) return;
+  const q = (S.snap && S.snap.frame && S.snap.frame.data_quality) || null;
+  if (!q || q.ok !== false) { el.hidden = true; return; }
+  el.hidden = false;
+  el.innerHTML = `<b>⚠ 输入体检未通过 —— 本帧模型未参与推理，等级为「未标注」</b>　` +
+    `${esc((q.issues || []).join('；'))}` +
+    `<span class="dim">　（判级被跳过，而不是给出一个看起来正常的等级）</span>`;
+}
+
 function renderAll(animated, hasSnap) {
   if (!S.snap && !hasSnap) return;
+  // 警示条排在最前：即使后面某个面板渲染抛错，它也必须先出来
+  safeRender('dataWarn', renderDataWarning);
   safeRender('topbar', renderTopbar);
   safeRender('decision', () => renderDecision(animated ? S.lastLevel : null));
   // 跳变闪烁跟的是**规则口径**等级（三档、可核对），不是模型的二值概率
@@ -627,7 +660,7 @@ function renderAll(animated, hasSnap) {
 
 function renderDecision(prevLevel) {
   const d = S.snap.decision;
-  const r = d.rule, m = d.model;
+  const r = d.rule;
 
   const card = $('risk-card');
   card.style.borderLeftColor = levelColor(r.level);
@@ -653,21 +686,38 @@ function renderDecision(prevLevel) {
     rr.appendChild(div);
   });
 
-  // 两个口径：并列展示，不做一致性推断
+  // 运行限制 与 天气现象：并列展示，不做一致性推断
   $('dual-rule').textContent = r.name;
   $('dual-rule').style.color = levelColor(r.level);
-  $('dual-model').textContent = `${m.flag}　P=${num(m.p_adverse, 3)}`;
-  $('dual-model').style.color = (m.p_adverse >= 0.5) ? 'var(--restricted)' : 'var(--normal)';
+
+  const ph = d.phenomenon || {};
+  const pv = $('dual-phenomenon');
+  pv.textContent = ph.label || '—';
+  pv.style.color = phColor(ph.state);
+  $('dual-phenomenon-note').textContent = ph.note || '';
+  attachTip($('cell-phenomenon'),
+    `<span class='t-src'>天气现象怎么来的</span><br>` +
+    `现象名取自 <b>METAR 实测报文</b>（天气码 ${num(ph.code, 0)}` +
+    `${ph.abbrev ? ' = ' + esc(ph.abbrev) : ''}），<b>是报告不是预测</b> —— ` +
+    `分类头是二分类的，本来就分不出雨 / 雾 / 霾。<br>` +
+    (ph.state === 'normal'
+      ? `不利迹象 ${num(ph.p_adverse, 3)}，低于提示线 ${num(ph.p_hint, 2)} → 显示“天气良好”。`
+      : ph.state === 'adverse'
+        ? `METAR 报了具体现象，按原样显示，未做任何推断。`
+        : `METAR 未报不利现象，但不利迹象 ${num(ph.p_adverse, 3)} 超过提示线 ` +
+          `${num(ph.p_hint, 2)} → 不报“良好”，改说“不明”。`) +
+    `<br><span style='color:#FFB020'>⚠ 提示线是占位值</span>：该模型的输出量程远低于 0.5` +
+    `（实测 400 帧中位 0.05、最大 0.54），拿 0.5 当门槛会让 99% 的帧都显示“良好”。`);
 
   const v = $('verdict');
   v.className = 'verdict';
   v.textContent = '两者答不同问题 · 不一致属正常，不作置信度推断';
   attachTip(v,
     `<span class="t-src">为什么不做一致性推断</span><br>` +
-    `规则口径问「<b>是否越过运行限制</b>」（侧风/风速/能见度/云高）。<br>` +
-    `模型口径问「<b>METAR 天气是否属不利类别</b>」（BR/RA/HZ 等），是<b>二分类</b>概率。<br>` +
-    `二者不是对同一问题的两次独立测量，所以「一致」不能当置信度、「不一致」也不是异常。<br>` +
-    `实测就有「规则判受限 / 模型判无不利天气」的帧，两者都对。`);
+    `一边问「<b>是否越过运行限制</b>」（侧风/风速/能见度/云高，物理阈值）。<br>` +
+    `另一边问「<b>现在是什么天气</b>」，取自 <b>METAR 实测报文</b>（雨/雾/霾…）。<br>` +
+    `两者不是对同一问题的两次独立测量，所以「一致」不能当置信度、「不一致」也不是异常。<br>` +
+    `实测就有「风已到大风级别、而 METAR 报的是良好天气」的帧 —— 两者都对。`);
 
   $('action').textContent = d.action || '—';
 
@@ -680,7 +730,7 @@ function renderDecision(prevLevel) {
     ['能见度', num(w.visibility_mi, 2) + ' mi', '由数据自带的 <b>exo_scaler</b> 反标准化回物理量（英里）。上限 6.21 mi = 10 km = CAVOK 标准，可交叉验证单位。'],
     ['云高', num(w.cloud_height_ft, 0) + ' ft', '反标准化时带 <b>log1p</b> 逆变换：x = expm1(z·σ+μ)。上限 10000 ft。'],
     ['阵风', w.has_gust ? '有' : '无', 'gust_speed 字段实测恒为 0，不可用；阵风信息以 has_gust 为准。<b>注意 val/test 里 has_gust 恒为 0</b>，只在 train 出现。'],
-    ['CAVOK', w.is_cavok ? '是' : '否', 'CAVOK = 能见度 ≥10 km、无低于 5000 ft 的云、无显著天气；规则口径直接判正常。'],
+    ['CAVOK', w.is_cavok ? '是' : '否', 'CAVOK = 能见度 ≥10 km、无低于 5000 ft 的云、无显著天气。<b>它不含风</b> —— 所以规则口径只用它豁免能见度 / 云高两项，风速与侧风仍照常判定。（曾经写成"直接判正常"的全局短路，结果 30 m/s 强风被显示成正常。）'],
   ];
   kv.innerHTML = '';
   for (const [k, val, tip] of rows) {
@@ -797,21 +847,38 @@ function renderRunways() {
   const cell = (r, isNow) => {
     if (!r) return '<div class="rw-cell dim">—</div>';
     const over = r.over_danger ? ' over' : (r.over_restricted ? ' warn' : '');
+    // 侧风与风速**分开着色**：风与跑道近乎对齐时侧风很小（实测 30 m/s 顶风只对应
+    // 5.2 m/s 侧风），只按侧风着色会让"大风"完全看不见。危害里这两项是两回事。
+    const cw = r.over_danger_crosswind ? ' cx-over'
+      : (r.over_restricted_crosswind ? ' cx-warn' : '');
+    const wd = r.over_danger_wind ? ' wd-over'
+      : (r.over_restricted_wind ? ' wd-warn' : '');
     const d = (v) => (v === null || v === undefined || v === 0) ? ''
       : `<span class="d ${v > 0 ? 'up' : 'dn'}">${v > 0 ? '+' : ''}${num(v, 1)}</span>`;
+    const marks = [];
+    if (r.over_danger_wind) marks.push('风速 ≥ 危险阈值');
+    else if (r.over_restricted_wind) marks.push('风速 ≥ 受限阈值');
+    if (r.over_danger_crosswind) marks.push('侧风 ≥ 危险阈值');
+    else if (r.over_restricted_crosswind) marks.push('侧风 ≥ 受限阈值');
     // ⚠ 提示文本写在**属性值**里，内部一律单引号 —— 属性由双引号定界，
     // 里面再出现双引号会提前闭合属性、把尾巴当正文渲染出来。
     const tip = `<span class='t-src'>物理计算（不经过模型）` +
       `${isNow ? ' · 实测风场' : ' · 风场来自预报'}</span><br>` +
       `跑道 ${esc(r.designator)}，真方位 ${num(r.heading_true_deg, 1)}°<br>` +
-      `风速 ${num(r.wind_speed, 2)} m/s，风向 ${num(r.wind_dir, 1)}°<br>` +
-      `顶风 ${num(r.headwind, 1)} · 顺风 ${num(r.tailwind, 1)} m/s<br>` +
-      `侧风 ${num(r.abs_crosswind, 2)} m/s（严重度 ${num(r.crosswind_ratio, 3)}，≥1 越限）` +
-      (isNow ? '' : `<br>相对此刻：Δ侧风 ${num(r.crosswind_delta, 1)} · Δ风速 ${num(r.wind_speed_delta, 1)} m/s`) +
-      `${r.verified ? '' : "<br><span style='color:#FFB020'>⚠ 跑道方位未按 AIP 核实</span>"}`;
+      `风速 ${num(r.wind_speed, 2)} m/s（阈值 ${num(r.threshold_wind_restricted, 1)} / ` +
+      `${num(r.threshold_wind_danger, 1)}，严重度 ${num(r.wind_ratio, 3)}）<br>` +
+      `侧风 ${num(r.abs_crosswind, 2)} m/s（阈值 ${num(r.threshold_restricted, 1)} / ` +
+      `${num(r.threshold_danger, 1)}，严重度 ${num(r.crosswind_ratio, 3)}）<br>` +
+      `风向 ${num(r.wind_dir, 1)}° · 顶风 ${num(r.headwind, 1)} · ` +
+      `顺风 ${num(r.tailwind, 1)} m/s<br>` +
+      (marks.length ? `<b style='color:#FF4D4F'>越限：${marks.join('；')}</b><br>` : '') +
+      (isNow ? '' : `相对此刻：Δ侧风 ${num(r.crosswind_delta, 1)} · ` +
+        `Δ风速 ${num(r.wind_speed_delta, 1)} m/s<br>`) +
+      `${r.verified ? '' : "<span style='color:#FFB020'>⚠ 跑道方位未按 AIP 核实</span>"}`;
     return `<div class="rw-cell${over}" data-tip="${tip}">` +
-      `<span>风 <b>${num(r.wind_speed, 1)}</b></span>` +
-      `<span class="cx">侧 <b>${num(r.abs_crosswind, 1)}</b>${isNow ? '' : d(r.crosswind_delta)}</span></div>`;
+      `<span class="rw-wd${wd}">风 <b>${num(r.wind_speed, 1)}</b></span>` +
+      `<span class="rw-cx${cw}">侧 <b>${num(r.abs_crosswind, 1)}</b>` +
+      `${isNow ? '' : d(r.crosswind_delta)}</span></div>`;
   };
 
   let h = '<div class="rw-row rw-head"><div class="rw-id">跑道</div>' + cols.map((c) =>
@@ -1010,13 +1077,13 @@ function renderTimeline() {
     s += `<text x="${x(p).toFixed(1)}" y="${padT - 8}" text-anchor="middle" fill="#FF4D4F" font-size="11">▲</text>`;
   }
 
-  // 模型口径：当前帧判定。模型是**二分类**（不利/无不利），故这里只画二值色，
-  // 不假装它有三档 —— 三档是规则口径的事（上方色带）。
-  const mAdverse = S.snap ? (S.snap.decision.model.p_adverse ?? 0) >= 0.5 : false;
-  const mLevel = mAdverse ? 1 : 0;
+  // 天气现象：当前帧。它只有两态（有/无具体天气现象），故画二值色；
+  // 三档（红黄绿）是运行限制那条轴的事（上方色带），两者不共用颜色。
+  const phState = (S.snap && S.snap.decision.phenomenon)
+    ? S.snap.decision.phenomenon.state : 'unknown';
   if (S.snap) {
     s += `<polygon points="${x(S.pos) - 6},${ruleY + 16} ${x(S.pos) + 6},${ruleY + 16} ${x(S.pos)},${ruleY + 24}" ` +
-      `fill="${levelColor(mLevel)}"/>`;
+      `fill="${phColor(phState)}"/>`;
     s += `<text x="${x(S.pos)}" y="${H - 4}" text-anchor="middle" fill="#E6EDF3" font-size="10">${esc(S.snap.frame.timestamp)}</text>`;
   }
 
@@ -1040,7 +1107,8 @@ function renderTimeline() {
   };
   attachTip(svg,
     `<span class="t-src">时间轴</span><br>` +
-    `底色带 = <b>规则口径</b>（业务阈值判定）；三角标记 = <b>模型口径</b>（分类头）。<br>` +
+    `底色带 = <b>运行限制</b>（物理阈值判定，红黄绿三档）；三角标记 = <b>天气现象</b>` +
+    `（取自 METAR 报文，浅蓝=良好 / 橙=有现象或不明）。<br>` +
     `圆点 = 实际采样帧，共 ${n} 帧。<br>` +
     `<span style="color:#FFB020">斜纹区 = 相邻采样间隔 &gt; ${S.meta.gap_threshold_min} 分钟，不是连续序列。</span><br>` +
     `点击任意位置可跳帧。`);
@@ -1112,7 +1180,7 @@ function renderFooter() {
       `horizons ${(m.model.horizons || []).join('/')}`,
     `归一化 ${m.bounds_path ? '复用 train bounds' : '<span class="warn">未找到 bounds.json</span>'}`,
     '阈值表 v0 占位值（须替换为机场实际运行标准）',
-    '口径：规则答「是否越过运行限制」· 模型答「METAR 天气是否属不利类别」· 跑道级细节为物理计算',
+    '口径：运行限制由物理阈值判定 · 天气现象取自 METAR 报文 · 跑道级细节为物理计算',
   ];
   $('footer').innerHTML = parts.map((p) => `<span>${p}</span>`).join('<span class="dim">│</span>');
 }
@@ -1139,20 +1207,24 @@ function renderDrawer() {
 
   $('drawer-body').innerHTML = `
     <h3>口径声明（最重要）</h3>
-    <p>本终端有<b>两个口径</b>，它们回答的是<b>两个不同的问题</b>，所以不能拿"是否一致"当可信度：</p>
+    <p>面板上并排的两格回答的是<b>两个不同的问题</b>，所以不能拿"是否一致"当可信度：</p>
     <table>
-      <tr><td><b>规则口径</b></td><td>问「<b>是否越过运行限制</b>」<br>
-        答：正常 / 受限 / 危险（三档）<br>
+      <tr><td><b>运行限制</b></td><td>问「<b>是否越过运行限制</b>」<br>
+        答：正常 / 受限 / 危险（三档，红黄绿）<br>
         依据：侧风 / 风速 / 能见度 / 云高的<b>物理阈值</b>，确定性计算，<b>不经过模型</b></td></tr>
-      <tr><td><b>模型口径</b></td><td>问「<b>METAR 天气是否属不利类别</b>」<br>
-        答：二分类概率 P(不利天气)<br>
-        依据：<b>risk.pth</b> 分类头（机场级，把 N 条跑道聚合成一个表示）</td></tr>
+      <tr><td><b>天气现象</b></td><td>问「<b>现在是什么天气</b>」<br>
+        答：天气良好 / 雨 / 轻雾 / 霾 / …（浅蓝 / 橙）<br>
+        依据：<b>METAR 实测报文</b>里的天气码 —— <b>是报告，不是预测</b></td></tr>
     </table>
     <div class="caveat">
-      实测就有「规则判受限、模型判无不利天气」的帧 —— 两者都对，只是问题不同（前者是运行限制，
-      后者是天气类别）。旧版把"双口径一致"当高置信证据，那是<b>概念错误</b>，故本版不做一致性推断。<br>
-      另外：模型主要是在<b>读 METAR</b>（只用 METAR 一类输入的 AUC 到 0.9993，单看能见度 0.946），
-      因为 BR(雾)/HZ(霾)/FG(雾) 本来就按能见度阈值定义。所以这一格**不是**"从传感器识别天气"的证据。<br>
+      两者刻意用<b>不同的颜色</b>：红黄绿表示"运行限制的严重度"，浅蓝/橙只表示"有没有天气现象"，
+      不是同一个轴，避免把"天气良好"的浅蓝读成安全通行证。<br>
+      实测就有「风已到大风级别、而 METAR 报的是良好天气」的帧 —— 两者都对，只是问题不同。<br>
+      <b>天气现象名不由模型给出</b>：分类头是二分类的（好天气 vs 其余），本来就分不出雨 / 雾 / 霾，
+      硬让它猜等于编。它的输出只当一条<b>旁证</b> —— METAR 报良好而无"不利迹象"时才报"天气良好"，
+      超过提示线就改说「天气现象不明」。<br>
+      另注：该分类头其实主要是在<b>读 METAR</b>（只用 METAR 一类输入的 AUC 到 0.9993，单看能见度 0.946），
+      因为 BR(雾)/HZ(霾) 本来就按能见度阈值定义 —— 所以它不是"从传感器识别天气"的证据。<br>
       <b>跑道级细节</b>（哪条跑道侧风超限）全部来自物理计算，不经过模型。
     </div>
 
@@ -1178,8 +1250,11 @@ function renderDrawer() {
       <tr><td>云高 受限 / 危险</td><td>${th.ceiling_restricted_ft} / ${th.ceiling_danger_ft} ft</td></tr>
       <tr><td>侧风 受限 / 危险</td><td>${th.crosswind_restricted_ms} / ${th.crosswind_danger_ms} m/s</td></tr>
       <tr><td>风速 受限 / 危险</td><td>${th.wind_restricted_ms} / ${th.wind_danger_ms} m/s</td></tr>
-      <tr><td>CAVOK 强制正常</td><td>${th.cavok_force_normal}</td></tr>
+      <tr><td>CAVOK 豁免能见度/云高</td><td>${th.cavok_skips_vis_ceiling}
+        <span class="dim">（CAVOK 不含风，风速/侧风仍单独判定）</span></td></tr>
       <tr><td>阵风至少受限</td><td>${th.gust_at_least_restricted}</td></tr>
+      <tr><td>「天气现象不明」提示线</td><td>不利迹象 ≥ ${th.adverse_hint_p}
+        <span class="dim">（不能用 0.5：该头量程实测中位 0.05、最大 0.54）</span></td></tr>
     </table>
     <div class="caveat">
       以上为<b>打通链路的占位值</b>，上生产前必须替换为该机场的实际运行标准
@@ -1232,14 +1307,27 @@ function renderDrawer() {
       预报时程的<b>能见度 / 云高沿用当前观测</b>（模型不预报它们），故其等级是混合量。
     </div>
 
-    <h3>传感器缺测（本服务<b>不提供</b>插补）</h3>
+    <h3>坏数据与缺测（本服务<b>不提供</b>插补）</h3>
     <div class="caveat">
-      AeroWF 论文把"传感器可靠性"列为动机之一，官方代码也带掩码重建解码器，但<b>实测它不可用</b>：
-      在 50% 随机点掩码下，模型重建 MSE 0.068，而一行 forward-fill（沿用上一个观测值）是 0.0047 ——
-      <b>输 14 倍</b>；换到物理通道是 30 倍。原因在架构：重建解码器的输入是<b>每条跑道的一个全局向量</b>
-      （时间轴在编码器出口的全局平均池化处被抹掉），所以它物理上无法插值，只能吐一条平滑曲线。<br>
-      因此本服务<b>不做插补</b>：缺测一律显式标注，而不是补一个看起来很像的数。竞赛大纲里
-      "用模型自带的插补能力做前置补全"这条<b>目前没有证据支持</b>，不应写进材料。
+      <b>先纠正一处曾经写错的话</b>：本面板以前写"缺测一律显式标注"，但代码里<b>既没有缺测检测、
+      也没有任何警示</b> —— 那是承诺与实现不符。现在改成下面这两条如实的说明。
+    </div>
+    <table>
+      <tr><td>已发布数据里有没有缺测</td><td><b>没有</b>。实测 1,372,800 个值里
+        <b>0 个 NaN/Inf</b>、<b>0 个整步全零</b>，各通道取值范围全部物理合理 ——
+        "缺测"在这份数据里<b>没有形态</b>（没有填充值、没有哨兵值），所以无法据此造一个检测器。</td></tr>
+      <tr><td>那本服务做什么</td><td><b>输入体检 + 拒绝推理</b>：查到形状不符、非有限值、
+        跑道数越界、METAR 无法反算物理量中的任意一条 → <b>不判级</b>（等级显示「未标注」）
+        并在界面顶部闪红条。跳过判级而不是给一个看起来正常的等级。</td></tr>
+    </table>
+    <div class="caveat">
+      <b>插补功能不可用，所以也不做。</b>AeroWF 论文把"传感器可靠性"列为动机之一，官方代码也带掩码重建
+      解码器，但实测它输给一行 forward-fill（沿用上一个观测值）：50% 随机点掩码下重建 MSE 0.068
+      vs forward-fill 0.0047 —— <b>差 14 倍</b>，物理通道差 30 倍。原因在架构：重建解码器的输入是
+      <b>每条跑道的一个全局向量</b>（时间轴在编码器出口的全局平均池化处被抹掉），物理上无法插值。<br>
+      所以：若接入真实 AWOS 后出现<b>持续</b>缺测，当前系统只能做到"发现异常就弃判"，
+      <b>不能补数</b>；要补数需要给解码器接 skip connection（未做）。竞赛大纲里
+      "用模型自带的插补能力做前置补全"这条<b>没有证据支持</b>。
     </div>
 
     <h3>实测时延与量化（<code>scripts/bench.py</code>）</h3>
@@ -1248,12 +1336,28 @@ function renderDrawer() {
       if (!bn) return '<div class="caveat">未找到 <b>scripts/bench.json</b> —— 先跑一次 ' +
         '<code>python scripts/bench.py</code>，本面板会自动读它（界面不写死数字）。</div>';
       const p = bn.paths || {};
+      const live = m.model || {};
+      // ⚠ bench 是**离线脚本**测的，可能跑在另一个解释器/设备上。不比对就直接展示，
+      // 等于拿"另一套配置的数字"冒充本进程的性能 —— 实测本机就是这样：
+      // bench 在 py3.8+CUDA(11.3ms) 上测，而服务跑在 py3.13+CPU(39.6ms) 上。
+      const mismatch = [];
+      if (bn.torch && live.torch_version && bn.torch !== live.torch_version) {
+        mismatch.push(`torch ${esc(bn.torch)} vs 本进程 ${esc(live.torch_version)}`);
+      }
+      if (Boolean(bn.cuda_available) !== Boolean(live.cuda_available)) {
+        mismatch.push(bn.cuda_available ? 'bench 在 GPU 上测、本进程跑在 CPU'
+                                        : 'bench 在 CPU 上测、本进程跑在 GPU');
+      }
+      const flag = mismatch.length
+        ? `<div class="caveat" style="border-color:#4a3316">⚠ <b>下表不是本进程的实测值</b>：` +
+          `${mismatch.join('；')}。<br>请以左侧「推理时延」面板里<b>本进程自己测</b>的数字为准。</div>`
+        : '';
       const row = (k, v, note) => v && v.p50_ms !== undefined
         ? `<tr><td>${k}</td><td>p50 <b>${v.p50_ms}</b> · p95 ${v.p95_ms} · p99 ${v.p99_ms} ms` +
           `　<span class="dim">${note}</span></td></tr>` : '';
       const ag = bn.agreement_int8_vs_cpu_fp32 || {};
       const agc = bn.agreement_cpu_vs_cuda || {};
-      return `<table>
+      return flag + `<table>
         ${row('CUDA fp32', p.cuda_fp32, `batch=1 · ${esc(bn.gpu || '')}`)}
         ${row('CPU fp32', p.cpu_fp32, 'batch=1')}
         ${row('CPU INT8', p.cpu_int8, 'PyTorch 动态量化')}

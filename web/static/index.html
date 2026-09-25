@@ -7,6 +7,8 @@
 <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
+<!-- 输入体检未通过时的全宽警示条：固定在最上方，不受网格布局影响 -->
+<div id="data-warn" hidden></div>
 <div id="app">
 
   <!-- ① 顶栏 -->
@@ -58,8 +60,8 @@
 
       <div class="block">
         <div class="block-title">
-          两个口径
-          <span class="src src-rule">规则</span><span class="src src-model">模型</span>
+          运行限制 与 天气现象
+          <span class="src src-rule">规则</span><span class="src src-phys">METAR</span>
         </div>
         <div id="dual">
           <div class="dual-cell">
@@ -67,10 +69,10 @@
             <div class="dual-val" id="dual-rule">—</div>
             <div class="dual-note">物理阈值 · 侧风/风速/能见度/云高</div>
           </div>
-          <div class="dual-cell">
-            <div class="dual-head">METAR 天气是否不利</div>
-            <div class="dual-val" id="dual-model">—</div>
-            <div class="dual-note">分类头 · 二分类概率</div>
+          <div class="dual-cell" id="cell-phenomenon">
+            <div class="dual-head">天气现象</div>
+            <div class="dual-val" id="dual-phenomenon">—</div>
+            <div class="dual-note" id="dual-phenomenon-note">—</div>
           </div>
         </div>
         <div id="verdict" class="verdict">—</div>
@@ -137,6 +139,8 @@
         <i class="sw" style="background:var(--normal)"></i>正常
         <i class="sw" style="background:var(--restricted)"></i>受限
         <i class="sw" style="background:var(--danger)"></i>危险
+        <i class="sw" style="background:var(--metar-ok)"></i>天气良好
+        <i class="sw" style="background:var(--metar-bad)"></i>有现象/不明
         <i class="sw hatch"></i>采样间断
       </span>
       <span class="tl-right">
