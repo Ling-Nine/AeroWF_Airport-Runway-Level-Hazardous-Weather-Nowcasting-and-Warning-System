@@ -1,0 +1,73 @@
+{
+  "host": "thinkbook",
+  "cpu": "Intel64 Family 6 Model 170 Stepping 4, GenuineIntel",
+  "torch": "2.1.0+cu118",
+  "cuda_available": true,
+  "gpu": "NVIDIA GeForce RTX 4060 Laptop GPU",
+  "parameters": 8644474,
+  "weights_mb": {
+    "risk": 40.9,
+    "forecast": 42.8
+  },
+  "data": {
+    "dir": "data/finetune",
+    "split": "test",
+    "airport": "ZBAA",
+    "windows": 100
+  },
+  "conditions": {
+    "timing": "batch=1, 60 samples, 8 warmup",
+    "note": "batch>1 的摊薄时延不能当在线时延报"
+  },
+  "paths": {
+    "cuda_fp32": {
+      "n": 60,
+      "batch": 1,
+      "mean_ms": 11.49,
+      "p50_ms": 11.28,
+      "p95_ms": 12.91,
+      "p99_ms": 13.56,
+      "max_ms": 14.24
+    },
+    "cuda_fp32_batched": {
+      "n": 4,
+      "batch": 16,
+      "p50_ms_per_sample": 1.08,
+      "mean_ms_per_sample": 1.08
+    },
+    "cpu_fp32": {
+      "n": 60,
+      "batch": 1,
+      "mean_ms": 30.48,
+      "p50_ms": 30.43,
+      "p95_ms": 31.47,
+      "p99_ms": 32.75,
+      "max_ms": 34.3
+    },
+    "cpu_int8": {
+      "n": 60,
+      "batch": 1,
+      "mean_ms": 32.31,
+      "p50_ms": 32.3,
+      "p95_ms": 33.09,
+      "p99_ms": 33.66,
+      "max_ms": 33.66,
+      "speedup_vs_cpu_fp32": 0.94,
+      "verdict": "不划算：没有更快；结论不一致（预报风速偏差过大）"
+    }
+  },
+  "agreement_cpu_vs_cuda": {
+    "label": "cpu_fp32",
+    "max_abs_delta_p_adverse": 0.0001,
+    "flag_flips": 0,
+    "n": 60,
+    "max_abs_delta_forecast_wind_ms": 0.002
+  },
+  "agreement_int8_vs_cpu_fp32": {
+    "label": "cpu_int8",
+    "max_abs_delta_p_adverse": 0.3509,
+    "flag_flips": 6,
+    "n": 60,
+    "max_abs_delta_forecast_wind_ms": 15.02
+  }
+}

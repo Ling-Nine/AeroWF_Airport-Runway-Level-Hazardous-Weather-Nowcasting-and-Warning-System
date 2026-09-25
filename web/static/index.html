@@ -1,0 +1,182 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=1920">
+<title>跑道级危险天气临近预警终端</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<div id="app">
+
+  <!-- ① 顶栏 -->
+  <header id="topbar">
+    <div class="tb-left">
+      <span class="brand">跑道级危险天气临近预警终端</span>
+      <span class="sep"></span>
+      <select id="airport" title="切换机场（跑道数随之变化）"></select>
+      <span class="sep"></span>
+      <span id="clock" class="mono">--:--</span>
+      <span id="window-span" class="dim mono"></span>
+    </div>
+    <div class="tb-center">
+      <span class="chip" id="chip-frame">帧 —/—</span>
+      <span class="chip" id="chip-rule">规则 —</span>
+      <span class="chip" id="chip-model">模型 —</span>
+      <span class="chip warn" id="chip-bookmarks">⚠ 关注帧 0</span>
+      <span class="chip" id="chip-contig">采样 —</span>
+      <span class="chip pulse on" id="pulse" hidden>● 实时推送中</span>
+    </div>
+    <div class="tb-right">
+      <span class="mode-switch">
+        <button class="btn active" id="mode-replay" title="逐帧回放历史数据">回放</button>
+        <button class="btn" id="mode-live" title="实时流：观测攒帧 → 真实推理 → 推送">实时</button>
+      </span>
+      <button class="btn" id="btn-bookmark" title="跳到下一个关注帧 (D)">▲ 关注帧 D</button>
+      <button class="btn" id="btn-drawer" title="数据与口径">⚙ 数据与口径</button>
+    </div>
+  </header>
+
+  <main id="grid">
+
+    <!-- ① 运行风险 -->
+    <section class="panel" id="panel-decision">
+      <h2>① 运行风险 <span class="src src-rule">规则口径</span></h2>
+
+      <div id="risk-card" class="risk-card">
+        <div class="risk-icon" id="risk-icon">●</div>
+        <div class="risk-body">
+          <div class="risk-name" id="risk-name">—</div>
+          <div class="risk-sub"><span id="risk-source">—</span></div>
+        </div>
+      </div>
+
+      <div class="block">
+        <div class="block-title">触发原因</div>
+        <div id="rule-reasons" class="reasons"></div>
+      </div>
+
+      <div class="block">
+        <div class="block-title">
+          两个口径
+          <span class="src src-rule">规则</span><span class="src src-model">模型</span>
+        </div>
+        <div id="dual">
+          <div class="dual-cell">
+            <div class="dual-head">是否越过运行限制</div>
+            <div class="dual-val" id="dual-rule">—</div>
+            <div class="dual-note">物理阈值 · 侧风/风速/能见度/云高</div>
+          </div>
+          <div class="dual-cell">
+            <div class="dual-head">METAR 天气是否不利</div>
+            <div class="dual-val" id="dual-model">—</div>
+            <div class="dual-note">分类头 · 二分类概率</div>
+          </div>
+        </div>
+        <div id="verdict" class="verdict">—</div>
+      </div>
+
+      <div class="block">
+        <div class="block-title">建议动作</div>
+        <div id="action" class="action">—</div>
+      </div>
+
+      <div class="block">
+        <div class="block-title">METAR <span class="src src-phys">物理量</span></div>
+        <div id="weather" class="kv"></div>
+      </div>
+
+      <div class="block">
+        <div class="block-title">推理时延 <span class="src src-model">模型输出</span></div>
+        <div id="latency" class="latency">—</div>
+      </div>
+    </section>
+
+    <!-- ② 跑道风况与阈值（此刻 + 预报） -->
+    <section class="panel" id="panel-runways">
+      <h2>② 跑道风况与阈值
+        <span class="src src-phys">物理计算</span>
+        <span class="src src-model">风场预报</span>
+        <span class="hint">点跑道行过滤右侧归因</span>
+      </h2>
+
+      <div id="forecast-skill" class="skill-line"></div>
+      <div id="runways"></div>
+      <div id="forecast-reasons"></div>
+
+      <div class="block" id="cb-chart-block">
+        <div class="block-title">侧风 vs 阈值 <span class="hint">虚线 = 受限 / 危险阈值</span></div>
+        <div id="cb-chart"></div>
+      </div>
+    </section>
+
+    <!-- ③ 触发变量 -->
+    <section class="panel" id="panel-attribution">
+      <h2>③ 触发变量归因 <span class="src src-phys">物理归因</span></h2>
+      <div id="filter-hint" class="filter-hint" hidden></div>
+      <div id="attribution"></div>
+      <div class="block">
+        <div class="legend">
+          <span><i class="sw" style="background:var(--model)"></i>模型</span>
+          <span><i class="sw" style="background:var(--phys)"></i>物理</span>
+          <span><i class="sw" style="background:var(--rule)"></i>规则</span>
+          <span><i class="sw" style="background:var(--muted)"></i>常量</span>
+        </div>
+      </div>
+    </section>
+
+  </main>
+
+  <!-- ④ 时间轴 -->
+  <section id="panel-timeline" class="panel">
+    <div class="tl-head">
+      <span class="tl-title">④ 风险时间轴</span>
+      <span class="src src-rule">规则口径</span>
+      <span class="src src-model">模型口径</span>
+      <span class="tl-legend">
+        <i class="sw" style="background:var(--normal)"></i>正常
+        <i class="sw" style="background:var(--restricted)"></i>受限
+        <i class="sw" style="background:var(--danger)"></i>危险
+        <i class="sw hatch"></i>采样间断
+      </span>
+      <span class="tl-right">
+        <span id="replay-controls">
+          <button class="btn" id="btn-play" title="播放/暂停 (Space)">▶ 播放</button>
+          <button class="btn" id="btn-speed" title="速度 (1/2/3)">1.0×</button>
+        </span>
+        <span id="live-controls" hidden>
+          <button class="btn" id="btn-live-pause" title="暂停推送">❚❚ 暂停</button>
+          <button class="btn" id="btn-live-reset" title="从当前机场首帧重新开始">⟲ 重放</button>
+          <select class="btn" id="live-rate" title="每条观测的到达间隔">
+            <option value="900">1:1 真实（15 min/条）</option>
+            <option value="60">压缩 15×（1 min/条）</option>
+            <option value="30" selected>压缩 30×（30 s/条）</option>
+            <option value="3">压缩 300×（3 s/条）</option>
+            <option value="0.6">压缩 1500×（0.6 s/条）</option>
+          </select>
+        </span>
+        <span class="dim" id="tl-hint">← → 逐帧 · Space 播放 · D 关注帧 · A 切机场</span>
+      </span>
+    </div>
+    <div id="live-info" hidden></div>
+    <div id="timeline"></div>
+    <div id="series"></div>
+  </section>
+
+  <footer id="footer"></footer>
+</div>
+
+<aside id="drawer" hidden>
+  <div class="drawer-head">
+    <span>数据与口径</span>
+    <button class="btn" id="btn-drawer-close">关闭 Esc</button>
+  </div>
+  <div id="drawer-body"></div>
+</aside>
+
+<div id="tooltip" hidden></div>
+<div id="toast" hidden></div>
+
+<script src="/static/app.js"></script>
+</body>
+</html>
