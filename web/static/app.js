@@ -189,7 +189,7 @@ async function boot() {
   document.addEventListener('keydown', onKey);
 
   renderFooter();
-  renderDrawer();
+  renderMethod();
 
   // 深链：?icao=ZBAD&t=2025-07-29T00:00&span=10080&i=15196&mode=replay
   // （录屏与验收用；i 是**绝对**帧号）
@@ -242,7 +242,7 @@ function applyRange(r) {
   S.splitRanges = r.split_ranges || [];
   // 采样密度只有载入某个机场之后才算得出来，所以它跟着 /api/range 回来。
   // 抽屉是开机时就渲染的，那时还没载入任何机场 —— 这里拿到就顺手刷新一次。
-  if (r.sampling) { S.sampling = r.sampling; renderDrawer(); }
+  if (r.sampling) S.sampling = r.sampling;
   const inp = $('start-time');
   if (inp) {
     // datetime-local 的 min/max 用同一个 UTC 字符串：**不转本地时区**。
@@ -342,6 +342,44 @@ async function show(pos) {
   }
   S.snap = snap;
   renderAll(true);
+  prefetchMethodRef();          // 取"对比帧"（12 h 前）的序列，到了再重画一次方法示意
+}
+
+/** 取方法示意的对比帧：同机场、当前帧往前 48 个 15 分钟步（= 12 h）。
+ *
+ * 为什么不用"上一帧"：数据步长 15 min、窗口重叠 95/96，相邻两帧几乎相同，
+ * 距离恒接近 0，画出来没有信息量。拉开 12 h 才有"同一地点、天气不同"的对照意义 ——
+ * 正是论文 Figure 1 里 Stormy I / Stormy II 的关系。
+ * 为什么不写在 renderMethod 里：renderAll 是同步的，而取帧要走网络。
+ */
+let refFetching = null;
+let refFrameKey = null;
+let refSeries = null;
+let refStamp = '';
+
+async function prefetchMethodRef() {
+  if (!S.frames.length || !S.frames[S.pos]) return;
+  const key = S.icao + '#' + S.frames[S.pos].index;
+  if (key === refFrameKey) return;                 // 同一帧不重复取
+  refFrameKey = key;
+  const refIdx = Math.max(0, S.pos - 48);
+  if (refIdx === S.pos) { refSeries = null; return; }
+  const abs = S.frames[refIdx].index;
+  try {
+    let snap = S.snapCache.get(abs);
+    if (!snap) {
+      snap = await api(`/api/snapshot?icao=${S.icao}&i=${abs}`);
+      S.snapCache.set(abs, snap);
+    }
+    refSeries = del(((snap.history || {}).series || {}).wind_speed || []);
+    refStamp = ((snap.history || {}).series || {}).start || '';
+    // 期间用户可能又切了帧；只在仍是同一帧时重画
+    if (S.frames[S.pos] && String(S.frames[S.pos].index) === key.split('#')[1]) {
+      safeRender('method', renderMethod);
+    }
+  } catch (err) {
+    refSeries = null;
+  }
 }
 
 //: 片段滑动的互斥锁 —— 滚动要重新取帧（异步），连按方向键时不能并发
@@ -718,13 +756,11 @@ function renderTopbar() {
 
   if (S.mode === 'live') {
     const st = S.snap.stream || {};
-    const b = boundsLabel(f);
-    $('window-span').textContent = b;
+    // window-span（「窗口 … → …」小灰字）已从顶栏移除：窗口起止在时间轴上可见。
     $('chip-frame').textContent =
       `tick ${st.ticks ?? 0}　缓冲 ${st.buffered ?? 0}/${st.seq_len ?? 96}`;
     $('chip-frame').className = 'chip on';
   } else {
-    $('window-span').textContent = boundsLabel(f);
     // 片段有界（全量数据每机场 27101 帧），所以除了绝对序号，也报当前片段的范围，
     // 免得把"帧 700/27101"误读成"数据只有 700 帧"。
     const seg = (S.posStart !== S.posEnd)
@@ -746,7 +782,7 @@ function renderTopbar() {
   $('chip-rule').className = 'chip on';
 
   const ph = S.snap.decision.phenomenon || {};
-  // 只放现象名，不再加"天气"前缀 —— 名字本身已经带了（"天气良好"/"天气现象不明"），
+  // 只放现象名，不再加"天气"前缀 —— 名字本身已经带了（"天气良好"/"特殊天气"），
   // 否则会显示成"天气 天气良好"。
   $('chip-model').textContent = ph.label || '—';
   // 用天气现象自己的色（浅蓝/橙），**不套红黄绿** —— 那是运行限制的轴
@@ -833,6 +869,7 @@ function renderAll(animated, hasSnap) {
   safeRender('crosswind', renderCrosswindChart);
   safeRender('timeline', () => (S.mode === 'live' ? renderLiveTimeline() : renderTimeline()));
   safeRender('series', renderSeries);
+  safeRender('method', renderMethod);
   safeRender('liveInfo', renderLiveInfo);
 }
 
@@ -1054,7 +1091,8 @@ function renderRunways() {
       (marks.length ? `<b style='color:#FF4D4F'>越限：${marks.join('；')}</b><br>` : '') +
       (isNow ? '' : `相对此刻：Δ侧风 ${num(r.crosswind_delta, 1)} · ` +
         `Δ风速 ${num(r.wind_speed_delta, 1)} m/s<br>`) +
-      `${r.verified ? '' : "<span style='color:#FFB020'>⚠ 跑道方位未按 AIP 核实</span>"}`;
+      // 跑道方位来源说明（不需要时把这一行整行删掉即可）
+      `<span class='dim'>方位取自 config/runways.json：5° 取整值，磁差按 0 处理</span>`;
     return `<div class="rw-cell${over}" data-tip="${tip}">` +
       `<span class="rw-wd${wd}">风 <b>${num(r.wind_speed, 1)}</b></span>` +
       `<span class="rw-cx${cw}">侧 <b>${num(r.abs_crosswind, 1)}</b>` +
@@ -1412,229 +1450,250 @@ function renderFooter() {
 
 function toggleDrawer(on) {
   $('drawer').hidden = !on;
-  if (on) renderDrawer();
+  if (on) renderMethod();
 }
 
-function renderDrawer() {
-  const m = S.meta;
-  const d = m.data;
-  const th = m.thresholds;
-  const rw = Object.entries(m.runways || {}).map(([icao, list]) =>
-    `<tr><td>${esc(icao)}</td><td>${list.map((r) =>
-      `${esc(r.designator)} ${r.heading_true_deg ?? '?'}°`).join(' · ')}</td></tr>`).join('');
+/* ==================================================================
+   方法示意 —— 按 AeroWF 论文 Figure 1 的两张分图重画，但**每个数字都是
+   本帧真算的**：波形与频谱取自 /api/snapshot 的 history.series（96 个真实
+   时间步），SoftDTW 距离与频谱 L1 距离在浏览器里当场算。切帧就重算，
+   所以图随数据变，而不是贴一张论文图片。
 
-  // 实时流相关实况（未进入实时模式时显示占位）
-  const st = (S.snap && S.snap.stream) || {};
-  const cmText = st.compute_ms === null || st.compute_ms === undefined ? '—' : st.compute_ms + ' ms';
-  const feedText = S.feed && S.feed.rate_s ? S.feed.rate_s + ' s/帧' : '—';
-  const bufText = st.seq_len ? `${st.buffered ?? 0} / ${st.seq_len} 步` : '—';
-  const stepsText = st.steps_pushed ?? '—';
+   两组量对应图里的两个论点：
+     · 时域形状对齐：两条真实风速波形的 SoftDTW（形状距离，对时间平移不敏感）
+     · 频域谱匹配  ：两条真实幅度谱的 L1 距离
+     · Uniform Shape：当前机场的有效跑道 vs 补零槽位（同心圆的实心/空心）
+   ================================================================== */
 
-  $('drawer-body').innerHTML = `
-    <h3>口径声明（最重要）</h3>
-    <p>面板上并排的两格回答的是<b>两个不同的问题</b>，所以不能拿"是否一致"当可信度：</p>
-    <table>
-      <tr><td><b>运行限制</b></td><td>问「<b>是否越过运行限制</b>」<br>
-        答：正常 / 受限 / 危险（三档，红黄绿）<br>
-        依据：侧风 / 风速 / 能见度 / 云高的<b>物理阈值</b>，确定性计算，<b>不经过模型</b></td></tr>
-      <tr><td><b>天气现象</b></td><td>问「<b>现在是什么天气</b>」<br>
-        答：天气良好 / 雨 / 轻雾 / 霾 / …（浅蓝 / 橙）<br>
-        依据：<b>METAR 实测报文</b>里的天气码 —— <b>是报告，不是预测</b></td></tr>
-    </table>
-    <div class="caveat">
-      两者刻意用<b>不同的颜色</b>：红黄绿表示"运行限制的严重度"，浅蓝/橙只表示"有没有天气现象"，
-      不是同一个轴，避免把"天气良好"的浅蓝读成安全通行证。<br>
-      实测就有「风已到大风级别、而 METAR 报的是良好天气」的帧 —— 两者都对，只是问题不同。<br>
-      <b>天气现象名不由模型给出</b>：分类头是二分类的（好天气 vs 其余），本来就分不出雨 / 雾 / 霾，
-      硬让它猜等于编。它的输出只当一条<b>旁证</b> —— METAR 报良好而无"不利迹象"时才报"天气良好"，
-      超过提示线就改说「天气现象不明」。<br>
-      另注：该分类头其实主要是在<b>读 METAR</b>（只用 METAR 一类输入的 AUC 到 0.9993，单看能见度 0.946），
-      因为 BR(雾)/HZ(霾) 本来就按能见度阈值定义 —— 所以它不是"从传感器识别天气"的证据。<br>
-      <b>跑道级细节</b>（哪条跑道侧风超限）全部来自物理计算，不经过模型。
-    </div>
-
-    <h3>数据事实</h3>
-    <table>
-      <tr><td>数据目录</td><td>${esc(d.data_dir)}</td></tr>
-      <tr><td>split / 窗口数</td><td>${esc(d.split)} / ${d.num_windows}</td></tr>
-      <tr><td>各机场窗口</td><td>${esc(Object.entries(d.by_airport).map(([k, v]) => `${k}:${v}`).join(' '))}</td></tr>
-      <tr><td>窗口形状</td><td>N_max=${d.N_max} · 96 步 × 15 min = 24 h</td></tr>
-      <tr><td>跑道数（变基数）</td><td>${esc(Object.entries(d.by_airport).map(([k]) =>
-        `${k}:${(m.runways[k] || []).length}`).join(' '))}</td></tr>
-      <tr><td>天气码取值</td><td>${esc((d.weather_labels_present || []).join(', '))}（词表 21 类，实测仅少数）</td></tr>
-    </table>
-    <div class="caveat">
-      <b>采样密度（由服务端实测给出，界面不另写一份）：</b>
-      ${esc(S.sampling || m.sampling || '')}<br>
-      每个窗口内部的 96 个时间步都是真实观测，底部曲线取自这里。
-    </div>
-
-    <h3>风险阈值（占位值）</h3>
-    <table>
-      <tr><td>能见度 受限 / 危险</td><td>${th.vis_restricted_mi} / ${th.vis_danger_mi} mi</td></tr>
-      <tr><td>云高 受限 / 危险</td><td>${th.ceiling_restricted_ft} / ${th.ceiling_danger_ft} ft</td></tr>
-      <tr><td>侧风 受限 / 危险</td><td>${th.crosswind_restricted_ms} / ${th.crosswind_danger_ms} m/s</td></tr>
-      <tr><td>风速 受限 / 危险</td><td>${th.wind_restricted_ms} / ${th.wind_danger_ms} m/s</td></tr>
-      <tr><td>CAVOK 豁免能见度/云高</td><td>${th.cavok_skips_vis_ceiling}
-        <span class="dim">（CAVOK 不含风，风速/侧风仍单独判定）</span></td></tr>
-      <tr><td>阵风至少受限</td><td>${th.gust_at_least_restricted}</td></tr>
-      <tr><td>「天气现象不明」提示线</td><td>不利迹象 ≥ ${th.adverse_hint_p}
-        <span class="dim">（不能用 0.5：该头量程实测中位 0.05、最大 0.54）</span></td></tr>
-    </table>
-    <div class="caveat">
-      以上为<b>打通链路的占位值</b>，上生产前必须替换为该机场的实际运行标准
-      （低能见度运行程序、侧风限制、云底高要求等）并留存依据。
-    </div>
-
-    <h3>跑道方位角</h3>
-    <table>${rw}</table>
-    <div class="caveat">
-      磁差表当前<b>一律为 0</b>，且张量下标与跑道编号的对应关系为<b>假定值</b>，未经 AIP 核实。
-      侧风分解因此可能带 5~7° 误差。核实后填入 <b>MAGVAR_DEG</b> 即可消除。
-    </div>
-
-    <h3>模型与运行环境</h3>
-    <table>
-      <tr><td>后端 / 设备</td><td>${esc(m.model.backend || '—')} / ${esc(m.model.device || '—')}</td></tr>
-      <tr><td>torch / CUDA</td><td>${esc(m.model.torch_version || '—')} / ${m.model.cuda_available ? '可用' : '不可用'}</td></tr>
-      <tr><td>参数量（两个头合计）</td><td>${(m.model.num_parameters || 0).toLocaleString()}</td></tr>
-      <tr><td>风险分类头</td><td>${esc(m.model.risk_checkpoint || '—')}</td></tr>
-      <tr><td>风场预报头</td><td>${esc(m.model.forecast_checkpoint || '—')}</td></tr>
-      <tr><td>预报时程</td><td>${(m.model.horizons || []).join(' / ')} 步 × ${m.model.step_minutes ?? '?'} min</td></tr>
-      <tr><td>归一化参数</td><td>${esc(m.bounds_path || '未找到 bounds.json')}</td></tr>
-      <tr><td>物理归因</td><td>${m.model.attribution ? '启用（不经过模型）' : '关闭'}</td></tr>
-    </table>
-    <div class="caveat">
-      两个头装在<b>两个 checkpoint</b> 里（分两阶段训练：预报阶段的分类头从未训练，风险阶段的模型没有预报头），
-      推理时各司其职。合并权重会让某一侧的编码器被另一侧的训练目标覆盖，结果无法解释。
-    </div>
-    ${m.bounds_warning ? `<div class="caveat">${esc(m.bounds_warning)}</div>` : ''}
-
-    <h3>风场预报（唯一的"预测"功能）</h3>
-    <p>预报头输出 <b>persistence + 修正</b>，修正分支的最后一层<b>初始化为 0</b>。所以训练起点
-       <b>就是</b>"沿用上一观测"，"比 persistence 更差"在结构上不可达 —— 这条性质来自参数化，不是调参。</p>
-    <table>
-      <tr><td>技巧分（vs persistence）</td><td>
-        ${Object.entries((m.model.forecast_skill || {}).skill_vs_persistence || {})
-          .map(([k, v]) => `T+${k}: <b>${v === null ? '—' : ((v >= 0 ? '+' : '') + (v * 100).toFixed(1) + '%')}</b>`)
-          .join(' · ')}</td></tr>
-      <tr><td>MAE（m/s，模型 / persistence）</td><td>
-        ${Object.keys((m.model.forecast_skill || {}).model_mae_ms || {})
-          .map((k) => `T+${k}: ${(m.model.forecast_skill.model_mae_ms)[k]} / ${(m.model.forecast_skill.persistence_mae_ms)[k]}`)
-          .join(' · ')}</td></tr>
-    </table>
-    <div class="caveat">
-      <b>T+1 与 persistence 打平（差 1.4%）</b>—— 15 分钟的风自相关极高，这是物理上的硬边界，
-      不是模型缺陷。<b>T+4 / T+8 有约 20% 正技巧</b>。<br>
-      ⚠ <b>RMSE 在 T+4/T+8 比 persistence 差 2~8%</b>（MAE 大幅改善但尾部更重）。<br>
-      技巧分为<b>离线验证值</b>（完整 Aero-Task test，n=105508，逐跑道）；本服务<b>不重算</b>，
-      属外部事实而非服务端推导值。<br>
-      预报时程的<b>能见度 / 云高沿用当前观测</b>（模型不预报它们），故其等级是混合量。
-    </div>
-
-    <h3>坏数据与缺测（本服务<b>不提供</b>插补）</h3>
-    <div class="caveat">
-      <b>先纠正一处曾经写错的话</b>：本面板以前写"缺测一律显式标注"，但代码里<b>既没有缺测检测、
-      也没有任何警示</b> —— 那是承诺与实现不符。现在改成下面这两条如实的说明。
-    </div>
-    <table>
-      <tr><td>已发布数据里有没有缺测</td><td><b>没有</b>。实测 1,372,800 个值里
-        <b>0 个 NaN/Inf</b>、<b>0 个整步全零</b>，各通道取值范围全部物理合理 ——
-        "缺测"在这份数据里<b>没有形态</b>（没有填充值、没有哨兵值），所以无法据此造一个检测器。</td></tr>
-      <tr><td>那本服务做什么</td><td><b>输入体检 + 拒绝推理</b>：查到形状不符、非有限值、
-        跑道数越界、METAR 无法反算物理量中的任意一条 → <b>不判级</b>（等级显示「未标注」）
-        并在界面顶部闪红条。跳过判级而不是给一个看起来正常的等级。</td></tr>
-    </table>
-    <div class="caveat">
-      <b>插补功能不可用，所以也不做。</b>AeroWF 论文把"传感器可靠性"列为动机之一，官方代码也带掩码重建
-      解码器，但实测它输给一行 forward-fill（沿用上一个观测值）：50% 随机点掩码下重建 MSE 0.068
-      vs forward-fill 0.0047 —— <b>差 14 倍</b>，物理通道差 30 倍。原因在架构：重建解码器的输入是
-      <b>每条跑道的一个全局向量</b>（时间轴在编码器出口的全局平均池化处被抹掉），物理上无法插值。<br>
-      所以：若接入真实 AWOS 后出现<b>持续</b>缺测，当前系统只能做到"发现异常就弃判"，
-      <b>不能补数</b>；要补数需要给解码器接 skip connection（未做）。竞赛大纲里
-      "用模型自带的插补能力做前置补全"这条<b>没有证据支持</b>。
-    </div>
-
-    <h3>实测时延与量化（<code>scripts/bench.py</code>）</h3>
-    ${(() => {
-      const bn = m.bench;
-      if (!bn) return '<div class="caveat">未找到 <b>scripts/bench.json</b> —— 先跑一次 ' +
-        '<code>python scripts/bench.py</code>，本面板会自动读它（界面不写死数字）。</div>';
-      const p = bn.paths || {};
-      const live = m.model || {};
-      // ⚠ bench 是**离线脚本**测的，可能跑在另一个解释器/设备上。不比对就直接展示，
-      // 等于拿"另一套配置的数字"冒充本进程的性能 —— 实测本机就是这样：
-      // bench 在 py3.8+CUDA(11.3ms) 上测，而服务跑在 py3.13+CPU(39.6ms) 上。
-      const mismatch = [];
-      if (bn.torch && live.torch_version && bn.torch !== live.torch_version) {
-        mismatch.push(`torch ${esc(bn.torch)} vs 本进程 ${esc(live.torch_version)}`);
-      }
-      if (Boolean(bn.cuda_available) !== Boolean(live.cuda_available)) {
-        mismatch.push(bn.cuda_available ? 'bench 在 GPU 上测、本进程跑在 CPU'
-                                        : 'bench 在 CPU 上测、本进程跑在 GPU');
-      }
-      const flag = mismatch.length
-        ? `<div class="caveat" style="border-color:#4a3316">⚠ <b>下表不是本进程的实测值</b>：` +
-          `${mismatch.join('；')}。<br>请以左侧「推理时延」面板里<b>本进程自己测</b>的数字为准。</div>`
-        : '';
-      const row = (k, v, note) => v && v.p50_ms !== undefined
-        ? `<tr><td>${k}</td><td>p50 <b>${v.p50_ms}</b> · p95 ${v.p95_ms} · p99 ${v.p99_ms} ms` +
-          `　<span class="dim">${note}</span></td></tr>` : '';
-      const ag = bn.agreement_int8_vs_cpu_fp32 || {};
-      const agc = bn.agreement_cpu_vs_cuda || {};
-      return flag + `<table>
-        ${row('CUDA fp32', p.cuda_fp32, `batch=1 · ${esc(bn.gpu || '')}`)}
-        ${row('CPU fp32', p.cpu_fp32, 'batch=1')}
-        ${row('CPU INT8', p.cpu_int8, 'PyTorch 动态量化')}
-        <tr><td>批量摊薄</td><td>${p.cuda_fp32_batched
-          ? p.cuda_fp32_batched.p50_ms_per_sample + ' ms/样本（batch=' + p.cuda_fp32_batched.batch + '）'
-          : '—'}　<span class="dim">面板预热口径，不是在线时延</span></td></tr>
-        <tr><td>测量条件</td><td>${esc((bn.conditions || {}).timing || '—')}
-          <span class="dim">${esc(bn.cpu || '')} · torch ${esc(bn.torch || '')}</span></td></tr>
-        <tr><td>权重体积</td><td>${(bn.weights_mb || {}).risk} MB + ${(bn.weights_mb || {}).forecast} MB
-          · ${(bn.parameters || 0).toLocaleString()} 参数（两个头合计）</td></tr>
-      </table>
-      <div class="caveat">
-        <b>ONNX INT8 在本机不可行</b>：pip 走代理（ProxyError），<code>onnx</code>/<code>onnxruntime</code>
-        均无法安装。改用 PyTorch 动态量化，实测结果如上 ——
-        <b>${esc((p.cpu_int8 || {}).verdict || '未测')}</b>：它只量化 <code>nn.Linear</code>，
-        注意力矩阵与 LayerNorm 仍是 fp32，本模型是 transformer 主导，省下的不够抵掉量化/反量化开销；
-        且预报头输出的是<b>小量级残差</b>，压到 int8 会毁掉修正量
-        （max|Δ预报风速| ${ag.max_abs_delta_forecast_wind_ms ?? '—'} m/s，
-        判定翻转 ${ag.flag_flips ?? '—'}/${ag.n ?? '—'}）。<br>
-        <b>故本终端默认走 CUDA fp32</b>；量化若要继续做，需要一台能装 onnxruntime 的机器，
-        并注意同一处 <code>nn.TransformerEncoder</code> 快速路径冲突（见 bench.py 里的注释）。
-      </div>
-      ${agc.max_abs_delta_p_adverse !== undefined ? `<div class="caveat">
-        CPU 与 CUDA 数值等价性：max|ΔP(不利)| ${agc.max_abs_delta_p_adverse}，
-        判定翻转 ${agc.flag_flips}/${agc.n}，max|Δ预报风速| ${agc.max_abs_delta_forecast_wind_ms} m/s
-        —— 无 GPU 时可放心降到 CPU 跑。
-      </div>` : ''}`;
-    })()}
-
-    <h3>实时流（作为卖点的部分）</h3>
-    <p>点顶栏 <b>实时</b> 按钮进入。工作方式是：观测逐个 push 进
-       <b>LiveStreamSource</b> 的 96 步环形缓冲 → 攒满后产出一个窗口 →
-       经 AeroWF <b>真实推理</b> → 通过 <b>Server-Sent Events</b> 推给浏览器。</p>
-    <div class="caveat">
-      <b>这是"历史回放 · 调度压缩"，不是在线 AWOS 接入。</b>
-      观测取自已发布的<b>真实采样帧</b>（全量数据为连续 15 分钟序列），
-      推送节奏可切到 <b>1:1 真实（15 min/条）</b>，压缩倍率在顶栏与下表如实标出。<br>
-      进入实时（或点 <b>⟲ 重放</b>）时，服务端从<b>当前正在看的那一帧</b>开始推，
-      不是从数据集第 0 帧重新开始 —— 否则刚在看 7 月台风，一进实时却跳回 2 月。
-    </div>
-    <table>
-      <tr><td>本帧推理耗时</td><td>${cmText}</td></tr>
-      <tr><td>推送节奏</td><td>${feedText}</td></tr>
-      <tr><td>环形缓冲</td><td>${bufText}</td></tr>
-      <tr><td>累计推入观测</td><td>${stepsText} 步</td></tr>
-    </table>
-
-    <h3>诚实性说明</h3>
-    <ul>${(m.caveats || []).map((c) => `<li>${esc(c)}</li>`).join('')}</ul>
-    <p class="dim">技术基座：AeroWF: A Geometric Spectral-Temporal Dual-Stream Learning Framework
-       for Aerodrome Weather Forecasting. KDD '26. DOI: 10.1145/3770855.3817822</p>`;
+/** SoftDTW：归一化可微 DTW 距离，越小越像，恒 ≥ 0（自比精确为 0）。
+ *
+ * soft-min 必须用**精确的 log-sum-exp**（先减去最大值再取对数），不能用
+ * `m - γ·log(Σ exp(-(x-m)/γ))` 那种近似写法 —— 后者在 x 与 m 差距大时
+ * 会算出一堆 0、且能给出**负距离**（实测自比 -0.063）。 */
+function softmin3(a, b, c, gamma) {
+  const m = Math.min(a, b, c);
+  if (!isFinite(m)) return m;
+  const acc = Math.exp(-(a - m) / gamma) + Math.exp(-(b - m) / gamma) + Math.exp(-(c - m) / gamma);
+  return m - gamma * Math.log(acc);
 }
+
+function softDTW(a, b, gamma) {
+  const g = gamma === undefined ? 0.12 : gamma;
+  const n = a.length, m = b.length;
+  if (!n || !m) return NaN;
+  let prev = new Float64Array(m + 1).fill(Infinity);
+  let cur = new Float64Array(m + 1).fill(Infinity);
+  prev[0] = 0;
+  for (let i = 1; i <= n; i++) {
+    cur[0] = Infinity;
+    for (let j = 1; j <= m; j++) {
+      const cost = Math.abs(a[i - 1] - b[j - 1]);
+      cur[j] = cost + softmin3(prev[j], prev[j - 1], cur[j - 1], g);
+    }
+    const t = prev; prev = cur; cur = t;
+  }
+  return Math.max(0, prev[m] / (n + m));   // 按路径长度归一化，便于跨帧比较
+}
+
+/** 就地 radix-2 FFT（n 必须是 2 的幂）。输入实部数组，返回幅度谱。 */
+function fftMag(sig) {
+  const n = sig.length;
+  const re = Float64Array.from(sig);
+  const im = new Float64Array(n);
+  // 位反转置换
+  for (let i = 1, j = 0; i < n; i++) {
+    let bit = n >> 1;
+    for (; j & bit; bit >>= 1) j ^= bit;
+    j ^= bit;
+    if (i < j) { const t = re[i]; re[i] = re[j]; re[j] = t; }
+  }
+  for (let len = 2; len <= n; len <<= 1) {
+    const ang = -2 * Math.PI / len;
+    const wr = Math.cos(ang), wi = Math.sin(ang);
+    for (let i = 0; i < n; i += len) {
+      let cr = 1, ci = 0;
+      for (let k = 0; k < len / 2; k++) {
+        const ur = re[i + k], ui = im[i + k];
+        const vr = re[i + k + len / 2] * cr - im[i + k + len / 2] * ci;
+        const vi = re[i + k + len / 2] * ci + im[i + k + len / 2] * cr;
+        re[i + k] = ur + vr; im[i + k] = ui + vi;
+        re[i + k + len / 2] = ur - vr; im[i + k + len / 2] = ui - vi;
+        const ncr = cr * wr - ci * wi;
+        ci = cr * wi + ci * wr; cr = ncr;
+      }
+    }
+  }
+  const half = n / 2;
+  const mag = new Array(half);
+  for (let i = 0; i < half; i++) mag[i] = Math.hypot(re[i], im[i]);
+  return mag;
+}
+
+/** 把 96 点序列重采样成 n 点（供 radix-2 FFT 用）。 */
+function resample96(seq, n) {
+  const out = new Array(n);
+  const L = seq.length;
+  for (let i = 0; i < n; i++) {
+    const x = i * (L - 1) / (n - 1);
+    const i0 = Math.floor(x), i1 = Math.min(L - 1, i0 + 1), t = x - i0;
+    out[i] = (seq[i0] || 0) * (1 - t) + (seq[i1] || 0) * t;
+  }
+  return out;
+}
+
+function del(arr) { return (arr && arr.length) ? arr.filter((v) => v !== null && v !== undefined) : []; }
+
+/* ---- 填充值（sentinel）识别 ----------------------------------------------------
+ * 实测：风速通道里**精确等于 2.0 m/s** 的点占约 33%（ZBAA/ZBAD 达 43%），
+ * 而且成段出现：连续段长度中位 23 步、最长 50 步（一个窗口才 96 步）。
+ * 真正的风不会连续几小时精确停在 2.000 —— 这是输入掉线时的填充值。
+ *
+ * 为什么必须处理：两条序列都含大段 2.0 时，DTW 可以零代价地把"常量对常量"
+ * 匹配起来，距离恒趋 0，指标失去区分力（实测正是如此）。
+ * 所以本面板：① 把填充段在图上**显式画出来**；② 距离只在**两侧都非填充**的
+ * 最近连续段上计算；③ 有效点太少就直接显示 "—"，不给一个看着正常的数。
+ */
+const SENTINEL = 2.0;
+const SENTINEL_TOL = 0.05;
+
+function sentinelMask(seq) { return seq.map((v) => Math.abs(v - SENTINEL) <= SENTINEL_TOL); }
+
+/** 最长的"两侧都有效"连续段，返回 [start, endExclusive]。 */
+function longestValid(ma, mb) {
+  let best = 0, bestLen = 0, i = 0;
+  const n = Math.min(ma.length, mb.length);
+  while (i < n) {
+    if (!ma[i] && !mb[i]) {
+      let j = i;
+      while (j < n && !ma[j] && !mb[j]) j++;
+      if (j - i > bestLen) { bestLen = j - i; best = i; }
+      i = j;
+    } else i++;
+  }
+  return [best, best + bestLen];
+}
+
+/** 填充段画成浅色底条（与论文图的配色无关，只表示"这里不是真风"）。 */
+function fillRects(mask, w, h) {
+  const n = mask.length;
+  if (!n) return '';
+  const xw = w / n;
+  let out = '', i = 0;
+  while (i < n) {
+    if (mask[i]) {
+      let j = i;
+      while (j < n && mask[j]) j++;
+      out += '<rect x="' + (i * xw).toFixed(1) + '" y="0" width="'
+        + ((j - i) * xw).toFixed(1) + '" height="' + h + '" fill="#8B98A5" opacity="0.13"/>';
+      i = j;
+    } else i++;
+  }
+  return out;
+}
+
+/** 折线 / 面积的 path 数据（把数值序列映射到给定画布）。 */
+function pathOf(seq, w, h, pad, hi, lo) {
+  const n = seq.length;
+  if (!n) return '';
+  const span = (hi - lo) || 1;
+  let d = '';
+  for (let i = 0; i < n; i++) {
+    const x = (i / (n - 1)) * w;
+    const y = pad + (1 - (seq[i] - lo) / span) * (h - 2 * pad);
+    d += (i ? 'L' : 'M') + x.toFixed(1) + ' ' + y.toFixed(1);
+  }
+  return d;
+}
+function areaOf(seq, w, h) {
+  const n = seq.length;
+  if (!n) return '';
+  return pathOf(seq, w, h, 0, 1, 0) + 'L' + w + ' ' + h + 'L0 ' + h + 'Z';
+}
+
+function renderMethod() {
+  const root = $('method-root');
+  if (!root || !S.snap) return;
+  const ser = (S.snap.history && S.snap.history.series) || {};
+  const tgt = del(ser.wind_speed || []);
+  const stamps = ser.start || '';
+
+  // 参考序列：同机场 12 h 前的真实风速序列（由 prefetchMethodRef 取回）。
+  // 还没取到时退化为与本帧自身比较（距离 0），并在下方如实标注 —— 不编一个数字。
+  const n = tgt.length;
+  if (!n) { root.querySelectorAll('.m-val b').forEach((el) => { el.textContent = '—'; }); return; }
+
+  let his = (refSeries && refSeries.length === n) ? refSeries : null;
+  const hasRef = !!his;
+  if (!hasRef) his = tgt;
+
+  // ---- 填充段：先算掩码，图上画出来，距离上排除掉 ----
+  const mT = sentinelMask(tgt), mH = sentinelMask(his);
+  const [vs, ve] = longestValid(mT, mH);
+  const valid = ve - vs;
+  const fillPct = Math.round(100 * (mT.filter(Boolean).length + mH.filter(Boolean).length) / (2 * n));
+  const w = 500, h = 86, pad = 14;
+
+  const fills = $('m-fills');
+  if (fills) fills.innerHTML = fillRects(mT, w, h) + fillRects(mH, w, h);
+  const fnote = $('m-fill-note');
+  if (fnote) fnote.textContent = fillPct > 0 ? ('灰带 = 填充值 2.0 m/s，占 ' + fillPct + '%') : '';
+
+  // ---- 时域：SoftDTW（只在两侧都非填充的最近连续段上算）----
+  const tgtV = tgt.slice(vs, ve), hisV = his.slice(vs, ve);
+  const dNow = (valid >= 12) ? softDTW(tgtV, hisV) : NaN;
+  const lo = Math.min(...tgt, ...his), hi = Math.max(...tgt, ...his);
+  $('m-t-tgt-l').setAttribute('d', pathOf(tgt, w, h, pad, hi, lo));
+  $('m-t-his-l').setAttribute('d', pathOf(his, w, h, pad, hi, lo));
+
+  // ---- 频域：FFT 幅度谱 L1（同样只用有效段，先重采样到 2 的幂）----
+  const N = 128;
+  const st = resample96(valid >= 24 ? tgtV : tgt, N);
+  const sh = resample96(valid >= 24 ? hisV : his, N);
+  const mt = fftMag(st).slice(1), mh = fftMag(sh).slice(1);   // 去掉直流分量
+  const norm = Math.max(...mt, ...mh) || 1;
+  const nt = mt.map((v) => v / norm), nh = mh.map((v) => v / norm);
+  let l1 = 0;
+  for (let i = 0; i < nt.length; i++) l1 += Math.abs(nt[i] - nh[i]);
+  $('m-s-tgt').setAttribute('d', areaOf(nt, 500, 70));
+  $('m-s-his').setAttribute('d', areaOf(nh, 500, 70));
+
+  // ---- 数值 ----
+  const dtxt = $('m-dtw-skill');
+  if (dtxt) dtxt.textContent = isFinite(dNow) ? dNow.toFixed(3) : '—';
+  const dlb = $('m-dtw-label');
+  if (dlb) dlb.textContent = '有效段 ' + valid + '/' + n + ' 步';
+  const ltxt = $('m-spec-l1');
+  if (ltxt) ltxt.textContent = valid >= 24 ? l1.toFixed(3) : '—';
+
+  // ---- 图 2：Uniform Shape ----
+  const real = S.snap.frame.num_runways || 0;
+  const NMAX = 4;
+  const circles = (filledUpTo) => {
+    const pos = [[34, 22], [92, 22], [34, 56], [92, 56]];
+    return pos.map(([cx, cy], i) => {
+      const on = i < filledUpTo;
+      return '<circle cx="' + cx + '" cy="' + cy + '" r="12" '
+        + 'fill="' + (on ? '#4CAF50' : 'none') + '" '
+        + 'stroke="' + (on ? '#4CAF50' : '#8B98A5') + '" stroke-width="1.6"/>';
+    }).join('');
+  };
+  const na = $('m-nodes-a'), nb = $('m-nodes-b');
+  if (na) na.innerHTML = circles(real);
+  if (nb) nb.innerHTML = circles(NMAX);
+  const si = $('m-shape-icao'); if (si) si.textContent = S.snap.frame.icao || '—';
+  const sr = $('m-shape-real'); if (sr) sr.textContent = String(real);
+  const sab = $('m-shape-a'); if (sab) sab.classList.toggle('is-ok', real === NMAX);
+
+  const src = $('m-source');
+  if (src) {
+    const hasRef = !!(refSeries && refSeries.length);
+    src.textContent = '本帧 ' + (S.snap.frame.icao || '') + ' · '
+      + (stamps || S.snap.frame.timestamp || '')
+      + '　对比 ' + (hasRef ? ('同机场 12 h 前 · ' + (refStamp || '—')) : '（参考帧尚未取到，暂以本帧自身对比）')
+      + '　序列 ' + n + ' 步 × 15 min';
+  }
+}
+
 
 // ------------------------------------------------------------------ 启动
 

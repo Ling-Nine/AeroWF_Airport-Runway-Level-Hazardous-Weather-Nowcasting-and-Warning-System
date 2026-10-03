@@ -24,11 +24,20 @@
   --metar-ok:  #6FD3F2;   /* 天气良好：浅蓝 */
   --metar-bad: #FF8A3D;   /* 有天气现象 / 现象不明：橙 */
 
+  /* 方法示意面板专用：沿用论文 Figure 1 的语义配色
+     红 = 传统做法 / 目标帧；绿 = AeroWF 提出 / 历史帧 */
+  --m-red:   #E05252;
+  --m-green: #4CAF50;
+
   --mono: ui-monospace, "Cascadia Mono", Consolas, "DejaVu Sans Mono", monospace;
   --sans: "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", system-ui, sans-serif;
 }
 
 * { box-sizing: border-box; }
+
+/* 让浏览器把原生控件（日期选择器弹层、下拉列表、默认滚动条）一并按暗色渲染。
+   这条是「日期选择控件」能真正变高级的前提：不写它，点开日历永远是白底。 */
+:root { color-scheme: dark; }
 
 html, body {
   margin: 0;
@@ -56,7 +65,8 @@ html, body {
 
 #app {
   display: grid;
-  grid-template-rows: 52px 1fr 276px 30px;
+  /* 顶栏由固定 52px 改为内容自适应：加高后不必在几个断点里各改一遍 */
+  grid-template-rows: auto 1fr 276px 30px;
   grid-template-columns: 1fr;
   gap: 8px;
   padding: 8px;
@@ -83,13 +93,9 @@ html, body {
 .brand { font-size: 16px; font-weight: 600; letter-spacing: .5px; white-space: nowrap; }
 .sep { width: 1px; height: 20px; background: var(--line); flex: 0 0 auto; }
 
-#window-span {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  max-width: 26ch;
-  flex: 0 1 auto;
-}
+/* #window-span（「窗口 … → …」小灰字）已从顶栏移除。节点若被彻底删除，
+   这条规则只是空转；若仍在则彻底隐藏，不留占位、不留 flex gap。 */
+#window-span { display: none !important; }
 
 #airport {
   background: var(--panel-2);
@@ -132,6 +138,161 @@ html, body {
 }
 .btn:hover { border-color: var(--phys); color: #fff; }
 .btn.active { border-color: var(--phys); color: var(--phys); }
+
+/* 键盘可达性：只在键盘操作时显示焦点环，鼠标点击不显示 */
+#app :focus-visible,
+#drawer :focus-visible {
+  outline: 2px solid var(--phys);
+  outline-offset: 2px;
+}
+
+/* ================================================================
+   滚动条统一
+   布局事实：html/body 是 overflow:hidden，#grid 没有 overflow ——
+   滚动条全部出现在 .panel 内部（左/中/右三个信息面板）与 #drawer 里。
+   裸滚动条是这份界面最"初始"的地方，这里统一成细的浮层式滚动条。
+   Firefox 走 scrollbar-*，Chromium/Edge 走 ::-webkit-scrollbar，两套都要写。
+   ================================================================ */
+
+/* Firefox */
+.panel, #drawer {
+  scrollbar-width: thin;
+  scrollbar-color: #2b3a4d transparent;
+}
+.panel:hover, #drawer:hover { scrollbar-color: #43596f transparent; }
+
+/* Chromium / Edge / WebKit */
+.panel::-webkit-scrollbar,
+#drawer::-webkit-scrollbar { width: 10px; height: 10px; }
+
+.panel::-webkit-scrollbar-track,
+#drawer::-webkit-scrollbar-track { background: transparent; }
+
+.panel::-webkit-scrollbar-thumb,
+#drawer::-webkit-scrollbar-thumb {
+  background: #2b3a4d;
+  border-radius: 999px;
+  /* 透明边框把滑块收窄成 6px 的浮层，视觉上更轻 */
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+.panel:hover::-webkit-scrollbar-thumb,
+#drawer:hover::-webkit-scrollbar-thumb { background: #43596f; background-clip: padding-box; }
+
+.panel::-webkit-scrollbar-thumb:hover,
+#drawer::-webkit-scrollbar-thumb:hover { background: var(--phys); background-clip: padding-box; }
+
+.panel::-webkit-scrollbar-corner,
+#drawer::-webkit-scrollbar-corner { background: transparent; }
+
+/* ================================================================
+   顶栏排版：左「看哪儿 + 看哪段」→ 中「此刻」→ 右「怎么用」
+   ================================================================ */
+
+#topbar {
+  padding: 13px 16px;
+  border-radius: 8px;
+  background:
+    linear-gradient(180deg, rgba(255,255,255,.035), rgba(255,255,255,0) 42%),
+    var(--panel);
+  box-shadow: 0 1px 0 rgba(255,255,255,.03) inset, 0 8px 20px rgba(0,0,0,.28);
+}
+.tb-left   { gap: 9px; }
+.tb-center { gap: 10px; }
+.tb-right  { gap: 9px; }
+
+/* 控件统一高度，避免下拉/输入/按钮基线不齐 */
+.sel, .timegroup, #topbar .btn { height: 32px; }
+#topbar .btn { display: inline-flex; align-items: center; padding: 0 11px; }
+.mode-switch { height: 32px; }
+.mode-switch .btn { height: 100%; }
+
+.brand {
+  margin-right: 6px;
+  padding-right: 12px;
+  border-right: 1px solid var(--line);
+}
+
+/* 时钟：顶栏的视觉焦点 */
+#clock { font-size: 19px; }
+
+/* 两类下拉：原生箭头太粗糙，换成内嵌 SVG 细箭头 */
+.sel {
+  -webkit-appearance: none;
+  appearance: none;
+  background-color: var(--panel-2);
+  background-image: url("data:image/svg+xml;charset=utf-8,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='M2.6 4.6 6 8l3.4-3.4' fill='none' stroke='%238B98A5' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 8px center;
+  background-size: 11px;
+  color: var(--text);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  font-family: var(--mono);
+  font-size: 14px;
+  padding: 6px 28px 6px 10px;
+  cursor: pointer;
+  transition: border-color .15s, background-color .15s;
+}
+.sel:hover { border-color: #2f445c; background-color: #111a25; }
+.sel:focus-visible { border-color: var(--phys); }
+.sel-airport { font-size: 15px; font-weight: 600; letter-spacing: .4px; min-width: 104px; }
+.sel-span    { font-size: 13px; padding-right: 26px; }
+
+/* 日期时间：包一层 pill 容器，左侧补一枚细线时钟图标。
+   input[type=datetime-local] 在 Chromium 里无法可靠地用伪元素加装饰，
+   所以装饰做在容器上，input 本身去壳。 */
+.timegroup {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 0 10px;
+  height: 32px;
+  cursor: text;
+  transition: border-color .15s, box-shadow .15s, background-color .15s;
+}
+.timegroup:hover { border-color: #2f445c; background-color: #111a25; }
+.timegroup:focus-within {
+  border-color: var(--phys);
+  box-shadow: 0 0 0 3px rgba(59,157,255,.14);
+}
+.tg-ico { color: var(--muted); flex: 0 0 auto; }
+.timegroup:focus-within .tg-ico { color: var(--phys); }
+
+#start-time {
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+  border: 0;
+  outline: none;
+  color: var(--text);
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 13.5px;
+  letter-spacing: .3px;
+  padding: 0;
+  width: 13.4ch;          /* 恰好容纳 YYYY-MM-DDTHH:MM，避免宽度跳动 */
+  cursor: text;
+}
+/* 原生日历按钮：调成灰、悬停才亮 */
+#start-time::-webkit-calendar-picker-indicator {
+  opacity: .35;
+  cursor: pointer;
+  filter: invert(72%);
+  transition: opacity .15s, filter .15s;
+}
+#start-time::-webkit-calendar-picker-indicator:hover {
+  opacity: 1;
+  filter: invert(58%) sepia(85%) saturate(2400%) hue-rotate(190deg);
+}
+
+/* 状态 chip：收细，避免和时钟抢注意力；hidden 的不留占位 */
+.chip { padding: 3px 9px; font-size: 11.5px; }
+.chip[hidden] { display: none; }
+.pulse[hidden] { display: none; }
 
 /* ---------------------------------------------------------------- 主网格 */
 
@@ -212,7 +373,7 @@ html, body {
 .dual-head { font-size: 11px; color: var(--muted); }
 .dual-val  { font-size: 22px; font-weight: 700; margin-top: 2px; }
 .dual-note { font-size: 10px; color: var(--muted); margin-top: 2px; }
-/* 天气现象可能是"天气现象不明"这种较长的词，字号略小并允许换行 */
+/* 现象名长度不一（"特殊天气"这类词可能更长），字号略小并允许换行 */
 #dual-phenomenon { font-size: 19px; line-height: 1.2; }
 
 .verdict {
@@ -468,6 +629,101 @@ html, body {
 #drawer td { border-bottom: 1px dotted #1a2431; padding: 3px 4px; color: var(--muted); }
 #drawer td:first-child { color: var(--text); width: 46%; }
 .caveat { border-left: 3px solid var(--restricted); background: #191307; padding: 6px 10px; margin: 6px 0; }
+
+/* ================================================================
+   方法示意抽屉（内容按论文 Figure 1 的两张分图重画，数值为本帧现算）
+   配色沿用图里的语义：红＝传统做法 / 目标帧，绿＝AeroWF 提出 / 历史帧。
+   ================================================================ */
+
+#drawer { width: 600px; }
+#method-root { display: flex; flex-direction: column; gap: 14px; }
+
+.m-intro { margin: 0; font-size: 12px; line-height: 1.6; color: var(--muted); }
+.m-intro b { color: var(--text); }
+
+.m-fig {
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 10px 12px 12px;
+}
+.m-fig-title {
+  display: flex; align-items: baseline; gap: 8px;
+  padding-bottom: 8px; margin-bottom: 10px;
+  border-bottom: 1px solid var(--line);
+}
+.m-fig-title b { font-size: 13px; color: var(--text); }
+.m-fig-title .dim { font-size: 10.5px; }
+
+/* ---- 上排：传统路线 ---- */
+.m-lane {
+  display: flex; align-items: center; gap: 7px; flex-wrap: wrap;
+  padding: 8px 10px; border-radius: 6px; margin-bottom: 10px;
+}
+.m-lane-bad { background: rgba(255,77,79,.07); border: 1px dashed rgba(255,77,79,.45); }
+.m-lane-tag {
+  font-size: 10px; color: var(--danger);
+  border: 1px solid rgba(255,77,79,.5); border-radius: 3px; padding: 1px 5px;
+}
+.m-pill {
+  font-size: 10.5px; line-height: 1.3; text-align: center;
+  padding: 5px 9px; border-radius: 5px; white-space: nowrap;
+}
+.m-pill-bad  { background: #1b1f26; border: 1px solid #3a424e; color: #c9d1d9; }
+.m-pill-good { background: #16281a; border: 1px solid var(--m-green); color: var(--m-green); font-weight: 600; }
+.m-arrow { color: var(--muted); font-size: 12px; }
+.m-verdict { font-size: 11px; font-weight: 600; }
+.m-verdict-bad { color: var(--danger); }
+
+/* ---- 两张卡片：Shape / Spectrum ---- */
+.m-card {
+  border: 1px solid var(--line); border-radius: 6px;
+  background: #0b121a; padding: 8px 10px 4px; margin-bottom: 8px;
+}
+.m-card-head { display: flex; align-items: baseline; gap: 8px; margin-bottom: 4px; }
+.m-card-name { font-size: 12px; font-weight: 600; color: var(--m-green); }
+.m-cap { font-size: 10.5px; color: var(--muted); }
+.m-val { margin-left: auto; font-size: 11px; }
+.m-val b { font-family: var(--mono); font-size: 13px; color: var(--text); }
+.m-val .dim { margin-left: 5px; font-size: 10px; }
+
+.m-svg { display: block; width: 100%; height: auto; overflow: visible; }
+.m-axis { stroke: #223142; stroke-width: 1; }
+.m-axis-lb { fill: var(--muted); font-size: 8px; font-family: var(--sans); }
+.m-tag { font-size: 9px; font-family: var(--sans); }
+.m-tag-tgt { fill: var(--m-red); }
+.m-tag-his { fill: var(--m-green); }
+/* 填充值提示：与红/绿两条线区分开，用中性灰 */
+.m-tag-fill { font-size: 9px; font-family: var(--sans); fill: #8B98A5; }
+
+.m-line { fill: none; stroke-width: 1.4; }
+.m-line-tgt { stroke: var(--m-red); }
+.m-line-his { stroke: var(--m-green); }
+
+.m-area { stroke: none; }
+.m-area-tgt { fill: var(--m-red); opacity: .45; }
+.m-area-his { fill: var(--m-green); opacity: .45; }
+
+.m-concl { display: flex; align-items: center; gap: 8px; padding-top: 4px; font-size: 11px; }
+.m-concl .dim { line-height: 1.5; }
+.m-concl .dim b { color: var(--text); }
+
+/* ---- 图 2：Uniform Shape ---- */
+.m-shape-row { display: flex; align-items: center; justify-content: center; gap: 10px; }
+.m-shape-box {
+  flex: 0 0 auto; text-align: center;
+  border: 1px dashed var(--m-green); border-radius: 6px;
+  padding: 6px 8px 4px; background: rgba(76,175,80,.05);
+}
+.m-shape-name { font-size: 10.5px; color: var(--muted); margin-bottom: 2px; }
+.m-shape-name b { color: var(--m-green); }
+.m-svg-shape { width: 130px; }
+.m-shape-lb { font-size: 10px; }
+.m-shape-lb b { color: var(--text); }
+
+.m-note { margin: 10px 0 0; font-size: 11.5px; line-height: 1.65; color: var(--muted); }
+.m-note b { color: var(--text); }
+.m-foot { font-size: 10.5px; line-height: 1.65; border-top: 1px solid var(--line); padding-top: 8px; }
 
 #tooltip {
   position: fixed;

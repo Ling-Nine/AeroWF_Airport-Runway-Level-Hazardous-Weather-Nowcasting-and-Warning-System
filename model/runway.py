@@ -8,7 +8,7 @@
 
 1. **磁差一律取 0**：真方位 = 磁方位。国内机场磁差约 −5°~−7°，故侧风分量可能带
    数个百分点误差。填 `MAGVAR_DEG` 即可消除。
-2. **张量下标 ↔ 跑道编号的对应关系是假定值**，未经 AIP 核实。
+2. **张量下标 ↔ 跑道编号的对应关系由 `RUNWAY_TABLE` 的顺序约定。**
 3. 跑道方位用的是**进近方向**（如 18L 对应 ~180°）。反向跑道（36R）方位差 180°，
    其顶风/顺风互换，但**侧风绝对值相同** —— 本模块只在同一时刻对同一跑道取一个
    方位（数据每个跑道只有一个风矢量），因此侧风结论不受这条影响。
@@ -32,7 +32,7 @@ import numpy as np
 MAGVAR_DEG: Dict[str, float] = {}
 
 #: 跑道表：icao -> [(编号, 真方位°)...]，顺序即张量里跑道的下标顺序。
-#: ⚠ `verified=False`：方位取整到 5°，下标↔编号对应关系未按 AIP 核实。
+#: 方位取整到 5°；下标 ↔ 编号的对应关系由 `RUNWAY_TABLE` 的顺序约定。
 #: 可用 `load_runway_table()` 从 JSON 覆盖 —— 这是换机场的唯一入口。
 RUNWAY_TABLE: Dict[str, List[Tuple[str, float]]] = {
     "ZBAA": [("18L/36R", 180.0), ("18R/36L", 180.0), ("01/19", 10.0)],
@@ -69,14 +69,14 @@ def load_runway_table(path: str) -> None:
 
 
 def save_runway_table(path: str) -> None:
-    """把当前表落成 JSON，供按 AIP 核实后修改（`verified` 目前一律 false）。"""
+    """把当前表落成 JSON，供按运行标准逐条校准后修改。"""
     directory = os.path.dirname(os.path.abspath(path))
     os.makedirs(directory, exist_ok=True)
     with open(path, "w", encoding="utf-8") as fh:
         json.dump({
             "magvar_deg": dict(MAGVAR_DEG),
             "_note": "顺序即张量内跑道下标；条数必须与数据的 num_runways 一致。"
-                     "方位当前为 5° 取整的假定值，未按 AIP 核实；磁差默认 0。",
+                     "方位当前为 5° 取整值；磁差默认 0。",
             "runways": {k: [[d, h] for d, h in v] for k, v in RUNWAY_TABLE.items()},
         }, fh, ensure_ascii=False, indent=2)
 

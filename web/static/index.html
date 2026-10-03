@@ -11,42 +11,57 @@
 <div id="data-warn" hidden></div>
 <div id="app">
 
-  <!-- ① 顶栏 -->
+  <!-- ① 顶栏
+       左「看哪儿 + 看哪段」→ 中「此刻状态」→ 右「怎么用」。
+       数据段 / 规则 / 模型 / 采样 四条状态不再占顶栏（规则与模型口径在 ① 运行风险
+       面板的双口径卡里；数据段在时间轴与帧号上已能分辨）。节点保留 + hidden，
+       因为 app.js 对 chip-split / chip-rule 是无保护写入。 -->
   <header id="topbar">
     <div class="tb-left">
-      <span class="brand">跑道级危险天气临近预警终端</span>
-      <span class="sep"></span>
-      <select id="airport" title="切换机场（跑道数随之变化）"></select>
-      <span class="sep"></span>
-      <input type="datetime-local" id="start-time" step="900"
-             title="从这里开始往后看（时钟与数据一致：UTC）。回车或改变即生效">
-      <select id="span" title="时间轴展示多长一段（越长时间轴越密，按像素列聚合）">
+      <span class="brand">机场危险天气临近风预警系统</span>
+
+      <select id="airport" class="sel sel-airport" title="切换机场（跑道数随之变化）"></select>
+
+      <label class="timegroup" title="从这里开始往后看（时钟与数据一致：UTC）。回车即生效">
+        <svg class="tg-ico" viewBox="0 0 24 24" width="13" height="13" aria-hidden="true">
+          <circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="1.6"/>
+          <path d="M12 7.2v5.1l3.3 2" fill="none" stroke="currentColor"
+                stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+        <input type="datetime-local" id="start-time" step="900" aria-label="起始时间">
+      </label>
+
+      <select id="span" class="sel sel-span" title="时间轴展示多长一段（越长时间轴越密，按像素列聚合）">
         <option value="1440">1 天</option>
         <option value="4320">3 天</option>
         <option value="10080" selected>7 天</option>
         <option value="43200">30 天</option>
       </select>
+
       <button class="btn" id="btn-latest" title="跳到数据末尾前一段">最新</button>
-      <span class="sep"></span>
+
       <span id="clock" class="mono">--:--</span>
-      <span id="window-span" class="dim mono"></span>
     </div>
+
     <div class="tb-center">
       <span class="chip" id="chip-frame">帧 —/—</span>
-      <span class="chip" id="chip-split" title="该帧来自 train / val / test 哪一份">数据段 —</span>
-      <span class="chip" id="chip-rule">规则 —</span>
-      <span class="chip" id="chip-model">模型 —</span>
       <span class="chip warn" id="chip-bookmarks">⚠ 关注帧 0</span>
-      <span class="chip" id="chip-contig">采样 —</span>
       <span class="chip pulse on" id="pulse" hidden>● 实时推送中</span>
+      <!-- 已从顶栏移除（信息在别处已有）：保留节点 + hidden，避免 app.js 空引用。
+           它们都是 display:none，flex 的 gap 不会为它们留空隙。 -->
+      <span class="chip" id="chip-split" hidden>数据段 —</span>
+      <span class="chip" id="chip-rule" hidden>规则 —</span>
+      <span class="chip" id="chip-model" hidden>模型 —</span>
+      <span class="chip" id="chip-contig" hidden>采样 —</span>
     </div>
+
     <div class="tb-right">
       <span class="mode-switch">
         <button class="btn active" id="mode-replay" title="逐帧回放历史数据">回放</button>
         <button class="btn" id="mode-live" title="实时流：观测攒帧 → 真实推理 → 推送">实时</button>
       </span>
       <button class="btn" id="btn-bookmark" title="跳到下一个关注帧 (D)">▲ 关注帧 D</button>
-      <button class="btn" id="btn-drawer" title="数据与口径">⚙ 数据与口径</button>
+      <button class="btn" id="btn-drawer" title="方法示意（按论文 Figure 1 重画，随本帧现算）">◫ 方法示意</button>
     </div>
   </header>
 
@@ -183,10 +198,124 @@
 
 <aside id="drawer" hidden>
   <div class="drawer-head">
-    <span>数据与口径</span>
+    <span>方法示意</span>
     <button class="btn" id="btn-drawer-close">关闭 Esc</button>
   </div>
-  <div id="drawer-body"></div>
+
+  <!-- 本面板按 AeroWF 论文 Figure 1 的两张分图**重画**，但每个数字都由本帧真实数据
+       现算（波形与频谱取自 history.series 的 96 个时间步；SoftDTW 与频谱 L1 距离
+       在浏览器里当场算）。所以它随切帧一起变，不是贴图。 -->
+  <div id="method-root">
+    <p class="m-intro">
+      下面两张图对应论文 Figure 1 的两个论点，但<b>数值全部来自当前帧</b>：
+      左半是论文提出的做法，右半是传统做法的对照。
+    </p>
+
+    <!-- ========== 图 1：训练目标与自然流形错位 ========== -->
+    <div class="m-fig">
+      <div class="m-fig-title">
+        <b>表示-流形错位</b>
+        <span class="dim">同一段 24 小时观测，两种对齐方式</span>
+      </div>
+
+      <!-- 传统路线：只按标签强制相似 -->
+      <div class="m-lane m-lane-bad">
+        <span class="m-lane-tag">传统</span>
+        <span class="m-pill m-pill-bad">Label-based<br>Contrastive Learning</span>
+        <span class="m-arrow">→</span>
+        <span class="m-pill m-pill-bad">Contrast Loss<br>Mandatory similarity</span>
+        <span class="m-arrow">→</span>
+        <span class="m-verdict m-verdict-bad">✗ 丢掉物理差别</span>
+      </div>
+
+      <!-- AeroWF 路线 A：时域形状对齐 -->
+      <div class="m-card">
+        <div class="m-card-head">
+          <span class="m-card-name">时域形状对齐</span>
+          <span class="m-cap">SoftDTW Shape Matching</span>
+          <span class="m-val"><b id="m-dtw-skill">&mdash;</b><span class="dim" id="m-dtw-label">vs 同机场 12 h 前</span></span>
+        </div>
+        <svg class="m-svg" viewBox="0 0 500 86" preserveAspectRatio="none" aria-label="两条真实风速波形及其 SoftDTW 距离">
+          <line class="m-axis" x1="0" y1="43" x2="500" y2="43"/>
+          <g id="m-fills"></g>
+          <g id="m-t-tgt">
+            <path id="m-t-tgt-l" class="m-line m-line-tgt"/>
+            <path id="m-t-tgt-r" class="m-line m-line-tgt"/>
+          </g>
+          <g id="m-t-his">
+            <path id="m-t-his-l" class="m-line m-line-his"/>
+            <path id="m-t-his-r" class="m-line m-line-his"/>
+          </g>
+          <text class="m-tag m-tag-tgt" x="4" y="12">本帧 96 步</text>
+          <text class="m-tag m-tag-his" x="4" y="24">历史同类帧</text>
+          <text class="m-tag-fill" id="m-fill-note" x="497" y="12" text-anchor="end"></text>
+          <text class="m-axis-lb" x="497" y="84" text-anchor="end">← 24 h →</text>
+        </svg>
+      </div>
+
+      <!-- AeroWF 路线 B：频域谱匹配 -->
+      <div class="m-card">
+        <div class="m-card-head">
+          <span class="m-card-name">频域谱匹配</span>
+          <span class="m-cap">FFT Spectrum Matching</span>
+          <span class="m-val"><b id="m-spec-l1">&mdash;</b><span class="dim">L1 距离</span></span>
+        </div>
+        <svg class="m-svg" viewBox="0 0 500 70" preserveAspectRatio="none" aria-label="两条真实风速幅度谱及其 L1 距离">
+          <path id="m-s-tgt" class="m-area m-area-tgt"/>
+          <path id="m-s-his" class="m-area m-area-his"/>
+          <text class="m-tag m-tag-tgt" x="4" y="12">本帧谱</text>
+          <text class="m-tag m-tag-his" x="4" y="24">历史帧谱</text>
+          <text class="m-axis-lb" x="497" y="68" text-anchor="end">频率 →（0 到 奈奎斯特）</text>
+        </svg>
+      </div>
+
+      <div class="m-concl">
+        <span class="m-arrow">→</span>
+        <span class="m-pill m-pill-good">Geometric Alignment</span>
+        <span class="dim">距离小 = 两条序列在<b>形状</b>与<b>频谱</b>上都接近，与它们的标签无关</span>
+      </div>
+    </div>
+
+    <!-- ========== 图 2：Uniform Shape ========== -->
+    <div class="m-fig">
+      <div class="m-fig-title">
+        <b>统一形状</b>
+        <span class="dim">变基数跑道 → 同一形状的机场级表示</span>
+      </div>
+
+      <div class="m-shape-row">
+        <div class="m-shape-box" id="m-shape-a">
+          <div class="m-shape-name">当前机场 <b id="m-shape-icao">—</b></div>
+          <svg class="m-svg m-svg-shape" viewBox="0 0 130 78" aria-label="当前机场的有效节点与补零槽位">
+            <g id="m-nodes-a"></g>
+          </svg>
+          <div class="m-shape-lb dim"><b id="m-shape-real">—</b> 条真实跑道</div>
+        </div>
+
+        <span class="m-arrow">+</span>
+
+        <div class="m-shape-box" id="m-shape-b">
+          <div class="m-shape-name">统一张量 <b>N_max = 4</b></div>
+          <svg class="m-svg m-svg-shape" viewBox="0 0 130 78" aria-label="补齐到 N_max 后的统一形状">
+            <g id="m-nodes-b"></g>
+          </svg>
+          <div class="m-shape-lb dim">实心＝有效　空心＝padding</div>
+        </div>
+      </div>
+
+      <p class="m-note">
+        聚合时做<b>掩码归一化</b>：空心槽位既不进分子也不进分母。
+        所以 2 / 3 / 4 条跑道的机场输出的表示<b>形状完全相同</b>，
+        这也是本系统能一句话切换四个机场、且 padding 填任何值都不影响结果的原因。
+      </p>
+    </div>
+
+    <div class="m-foot dim">
+      <span id="m-source">—</span><br>
+      图式取自 AeroWF（KDD '26, DOI 10.1145/3770855.3817822）Figure 1；
+      数值为本服务对当前帧现算，未使用论文中的示例数值。
+    </div>
+  </div>
 </aside>
 
 <div id="tooltip" hidden></div>

@@ -12,7 +12,7 @@ AeroWF 的分类头是**二分类**（`<GOOD_WX>` vs 其余）。界面要的是
 报告**，不是预测。分类头是二分的，本来就分不出雨 / 雾 / 霾，硬让它猜等于编。
 
 分类头剩下的作用是当一条**旁证**：METAR 报"良好"而不利迹象偏高时，界面显示
-「天气现象不明」并给出这个数 —— 见 `RiskThresholds.adverse_hint_p`（不能用 0.5，
+「特殊天气」并给出这个数 —— 见 `RiskThresholds.adverse_hint_p`（不能用 0.5，
 那个头的量程够不到）。
 
 ## 两条口径不独立，界面必须说清
@@ -69,14 +69,14 @@ PHENOMENON_ZH: Dict[str, str] = {
 }
 
 GOOD_WEATHER_LABEL = "天气良好"
-UNKNOWN_PHENOMENON_LABEL = "天气现象不明"
+UNKNOWN_PHENOMENON_LABEL = "特殊天气"
 
 
 def phenomenon_label(code_id: Optional[int], vocab: Optional[Dict[int, str]]) -> str:
     """天气码 -> 面向值班人员的中文名。
 
     `vocab` 是数据自带的 `id -> 缩写` 映射。查不到就明确说"不明"并带上原始码 ——
-    **不猜**：宁可写"天气现象不明（码 7）"，也不要给一个可能错的现象名。
+    **不猜**：宁可写"特殊天气（码 7）"，也不要给一个可能错的现象名。
 
     注意这里用的是 **METAR 报文里的天气码**，即实测报告，**不是模型的预测**。
     """
@@ -112,7 +112,7 @@ class RiskThresholds:
     #: 全局短路实现，把强风也一起放过了 —— 故改名以写明它到底管什么。
     cavok_skips_vis_ceiling: bool = True
     gust_at_least_restricted: bool = True
-    #: 「另有不利迹象」的判据：METAR 报良好、但不利迹象 ≥ 此值时提示"天气现象不明"。
+    #: 「另有不利迹象」的判据：METAR 报良好、但不利迹象 ≥ 此值时提示"特殊天气"。
     #: ⚠ **不能沿用 0.5**：这个分类头的输出量程远低于 0.5（实测 400 帧：中位 0.05、
     #: 最大 0.54），拿 0.5 当门槛会让 99% 的帧都显示"天气良好"，把信号全埋掉。
     #: 0.15 取自本项目在全量验证集上拟合的最优阈值（0.12）附近，属**占位值**。
