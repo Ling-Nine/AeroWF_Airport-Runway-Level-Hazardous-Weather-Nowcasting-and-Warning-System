@@ -18,7 +18,7 @@
        因为 app.js 对 chip-split / chip-rule 是无保护写入。 -->
   <header id="topbar">
     <div class="tb-left">
-      <span class="brand">机场危险天气临近风预警系统</span>
+      <span class="brand">AeroWF · 机场跑道级气象风预警与空管决策终端</span>
 
       <select id="airport" class="sel sel-airport" title="切换机场（跑道数随之变化）"></select>
 
@@ -65,93 +65,168 @@
     </div>
   </header>
 
-  <main id="grid">
+    <main id="grid">
 
-    <!-- ① 运行风险 -->
-    <section class="panel" id="panel-decision">
-      <h2>① 运行风险 <span class="src src-rule">规则口径</span></h2>
-
-      <div id="risk-card" class="risk-card">
-        <div class="risk-icon" id="risk-icon">●</div>
-        <div class="risk-body">
-          <div class="risk-name" id="risk-name">—</div>
-          <div class="risk-sub"><span id="risk-source">—</span></div>
+    <!-- 左列：ATC 空管智能决策 + 运行风险判定 -->
+    <aside class="col-left">
+      <!-- ⚡ 空管跑道分配决策面板 -->
+      <section class="panel panel-atc" id="panel-atc">
+        <div class="panel-header">
+          <h2>⚡ 空管跑道决策矩阵 <span class="src src-model">ATC AI决策</span></h2>
+          <span class="mode-badge" id="atc-mode-badge">常态独立平行运行</span>
         </div>
-      </div>
 
-      <div class="block">
-        <div class="block-title">触发原因</div>
-        <div id="rule-reasons" class="reasons"></div>
-      </div>
-
-      <div class="block">
-        <div class="block-title">
-          运行限制 与 天气现象
-          <span class="src src-rule">规则</span><span class="src src-phys">METAR</span>
+        <!-- 跑道大换向预警条 (默认隐藏) -->
+        <div id="atc-warning-banner" class="atc-warn-banner" hidden>
+          <span class="warn-pulse">⚠️</span>
+          <span id="atc-warning-text" class="warn-text">预计未来风向大角度偏转</span>
         </div>
-        <div id="dual">
-          <div class="dual-cell">
-            <div class="dual-head">是否越过运行限制</div>
-            <div class="dual-val" id="dual-rule">—</div>
-            <div class="dual-note">物理阈值 · 侧风/风速/能见度/云高</div>
+
+        <!-- 推荐运行方向与起降双跑道推荐卡 -->
+        <div class="atc-flow-box">
+          <div class="atc-flow-title">
+            <span class="dim">推荐主运行流向:</span>
+            <span class="atc-flow-val" id="atc-flow-val">—</span>
           </div>
-          <div class="dual-cell" id="cell-phenomenon">
-            <div class="dual-head">天气现象</div>
-            <div class="dual-val" id="dual-phenomenon">—</div>
-            <div class="dual-note" id="dual-phenomenon-note">—</div>
+
+          <div class="atc-ops-grid">
+            <div class="atc-op-card arr" id="card-best-arrival">
+              <div class="atc-op-tag">主降推荐 (ARRIVAL)</div>
+              <div class="atc-rwy-num" id="atc-arr-rwy">—</div>
+              <div class="atc-rwy-wind" id="atc-arr-wind">顶风 — m/s · 侧风 — m/s</div>
+              <div class="atc-rwy-status" id="atc-arr-status">—</div>
+            </div>
+            <div class="atc-op-card dep" id="card-best-departure">
+              <div class="atc-op-tag">主起推荐 (DEPARTURE)</div>
+              <div class="atc-rwy-num" id="atc-dep-rwy">—</div>
+              <div class="atc-rwy-wind" id="atc-dep-wind">顶风 — m/s · 侧风 — m/s</div>
+              <div class="atc-rwy-status" id="atc-dep-status">—</div>
+            </div>
           </div>
         </div>
-        <div id="verdict" class="verdict">—</div>
+
+        <div class="block">
+          <div class="block-title">空管简要指令</div>
+          <div id="atc-summary" class="atc-summary-text">—</div>
+        </div>
+
+        <div class="block">
+          <div class="block-title">双向跑道端适航评分排名 <span class="hint">顺风严控 · 侧风规避</span></div>
+          <div id="atc-eval-list" class="atc-eval-list"></div>
+        </div>
+      </section>
+
+      <!-- ① 运行风险判定 -->
+      <section class="panel panel-decision" id="panel-decision">
+        <h2>① 运行风险与限制 <span class="src src-rule">规则口径</span></h2>
+
+        <div id="risk-card" class="risk-card">
+          <div class="risk-icon" id="risk-icon">●</div>
+          <div class="risk-body">
+            <div class="risk-name" id="risk-name">—</div>
+            <div class="risk-sub"><span id="risk-source">—</span></div>
+          </div>
+        </div>
+
+        <div class="block">
+          <div class="block-title">触发原因</div>
+          <div id="rule-reasons" class="reasons"></div>
+        </div>
+
+        <div class="block">
+          <div class="block-title">
+            运行限制 与 天气现象
+            <span class="src src-rule">规则</span><span class="src src-phys">METAR</span>
+          </div>
+          <div id="dual">
+            <div class="dual-cell">
+              <div class="dual-head">是否越过运行限制</div>
+              <div class="dual-val" id="dual-rule">—</div>
+              <div class="dual-note">物理阈值 · 侧风/风速/能见度/云高</div>
+            </div>
+            <div class="dual-cell" id="cell-phenomenon">
+              <div class="dual-head">天气现象</div>
+              <div class="dual-val" id="dual-phenomenon">—</div>
+              <div class="dual-note" id="dual-phenomenon-note">—</div>
+            </div>
+          </div>
+          <div id="verdict" class="verdict">—</div>
+        </div>
+
+        <div class="block">
+          <div class="block-title">建议动作</div>
+          <div id="action" class="action">—</div>
+        </div>
+      </section>
+    </aside>
+
+    <!-- 中列：AeroTwin 跑道空间态势雷达 (数字孪生) + 跑道风况与阈值 -->
+    <section class="col-center">
+      <!-- 🌐 AeroTwin 机场跑道空间气动雷达 -->
+      <div class="panel panel-radar" id="panel-radar">
+        <div class="radar-top">
+          <h2>🌐 机场跑道空间气动雷达 <span class="src src-phys">AeroTwin矢量孪生</span></h2>
+          <div class="radar-hud-stats">
+            <span class="hud-pill" id="hud-wind">风场: — m/s</span>
+            <span class="hud-pill" id="hud-dir">风向: —°</span>
+            <span class="hud-pill" id="hud-cross">侧风: — m/s</span>
+          </div>
+        </div>
+        <div class="radar-canvas-container" id="radar-canvas-wrap">
+          <canvas id="runway-radar-canvas" width="680" height="320"></canvas>
+        </div>
       </div>
 
-      <div class="block">
-        <div class="block-title">建议动作</div>
-        <div id="action" class="action">—</div>
-      </div>
+      <!-- ② 跑道风况与阈值（此刻 + 预报） -->
+      <div class="panel panel-runways" id="panel-runways">
+        <h2>② 跑道风况与时程预报
+          <span class="src src-phys">物理计算</span>
+          <span class="src src-model">风场预报</span>
+          <span class="hint">点跑道行过滤右侧归因</span>
+        </h2>
 
-      <div class="block">
-        <div class="block-title">METAR <span class="src src-phys">物理量</span></div>
-        <div id="weather" class="kv"></div>
-      </div>
+        <div id="forecast-skill" class="skill-line"></div>
+        <div id="runways"></div>
+        <div id="forecast-reasons"></div>
 
-      <div class="block">
-        <div class="block-title">推理时延 <span class="src src-model">模型输出</span></div>
-        <div id="latency" class="latency">—</div>
-      </div>
-    </section>
-
-    <!-- ② 跑道风况与阈值（此刻 + 预报） -->
-    <section class="panel" id="panel-runways">
-      <h2>② 跑道风况与阈值
-        <span class="src src-phys">物理计算</span>
-        <span class="src src-model">风场预报</span>
-        <span class="hint">点跑道行过滤右侧归因</span>
-      </h2>
-
-      <div id="forecast-skill" class="skill-line"></div>
-      <div id="runways"></div>
-      <div id="forecast-reasons"></div>
-
-      <div class="block" id="cb-chart-block">
-        <div class="block-title">侧风 vs 阈值 <span class="hint">虚线 = 受限 / 危险阈值</span></div>
-        <div id="cb-chart"></div>
-      </div>
-    </section>
-
-    <!-- ③ 触发变量 -->
-    <section class="panel" id="panel-attribution">
-      <h2>③ 触发变量归因 <span class="src src-phys">物理归因</span></h2>
-      <div id="filter-hint" class="filter-hint" hidden></div>
-      <div id="attribution"></div>
-      <div class="block">
-        <div class="legend">
-          <span><i class="sw" style="background:var(--model)"></i>模型</span>
-          <span><i class="sw" style="background:var(--phys)"></i>物理</span>
-          <span><i class="sw" style="background:var(--rule)"></i>规则</span>
-          <span><i class="sw" style="background:var(--muted)"></i>常量</span>
+        <div class="block" id="cb-chart-block">
+          <div class="block-title">侧风 vs 阈值 <span class="hint">虚线 = 受限 / 危险阈值</span></div>
+          <div id="cb-chart"></div>
         </div>
       </div>
     </section>
+
+    <!-- 右列：触发变量归因 + METAR 实况物理量与时延 -->
+    <aside class="col-right">
+      <!-- ③ 触发变量 -->
+      <section class="panel panel-attribution" id="panel-attribution">
+        <h2>③ 触发变量归因 <span class="src src-phys">物理归因</span></h2>
+        <div id="filter-hint" class="filter-hint" hidden></div>
+        <div id="attribution"></div>
+        <div class="block">
+          <div class="legend">
+            <span><i class="sw" style="background:var(--model)"></i>模型</span>
+            <span><i class="sw" style="background:var(--phys)"></i>物理</span>
+            <span><i class="sw" style="background:var(--rule)"></i>规则</span>
+            <span><i class="sw" style="background:var(--muted)"></i>常量</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- METAR 物理量与推理时延 -->
+      <section class="panel panel-telemetry">
+        <h2>METAR 气象与时延 <span class="src src-phys">实况</span></h2>
+        <div class="block" style="margin-top:0;">
+          <div class="block-title">METAR <span class="src src-phys">物理量</span></div>
+          <div id="weather" class="kv"></div>
+        </div>
+
+        <div class="block">
+          <div class="block-title">推理时延 <span class="src src-model">模型输出</span></div>
+          <div id="latency" class="latency">—</div>
+        </div>
+      </section>
+    </aside>
 
   </main>
 

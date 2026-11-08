@@ -37,6 +37,7 @@ from model.predict import HorizonRisk, Prediction, TorchPredictor
 from model.risk import (GOOD_WEATHER_LABEL, LEVEL_ACTION, RISK_DANGER, RISK_LEVELS,
                         RISK_NORMAL, RISK_RESTRICTED, UNKNOWN_PHENOMENON_LABEL,
                         RiskThresholds, phenomenon_label)
+from model.atc import build_atc_decision_matrix
 from model.runway import headings_for_icao, runway_wind_series
 
 #: 等级 -> Web 十六进制色
@@ -615,9 +616,36 @@ class DashboardState:
             "data_quality": dict(w.data_quality or {"ok": True, "issues": []}),
             "source": "AWOS 跑道观测（96 步 × 15 min = 24 h）+ METAR 例行报告",
         }
+        # 构建 ATC 跑道智能分配决策矩阵
+        atc_matrix_dict = None
+        try:
+            cur_vecs = (
+                w.runway_raw[:w.num_runways, -1, [1, 2]]
+                if (w.runway_raw is not None and w.runway_raw.shape[-1] > 2)
+                else np.zeros((w.num_runways, 2))
+            )
+            fc_vecs = getattr(pred, "forecast_vectors", None)
+            horizons = getattr(self.predictor, "horizons", (1, 4, 8))
+            step_minutes = getattr(self.predictor, "step_minutes", 15)
+            headings = headings_for_icao(icao, w.num_runways)
+            atc_mat = build_atc_decision_matrix(
+                airport=icao,
+                current_vectors=cur_vecs,
+                forecast_vectors=fc_vecs,
+                horizons=horizons,
+                step_minutes=step_minutes,
+                headings=headings,
+                restricted_ms=self.thresholds.crosswind_restricted_ms,
+                danger_ms=self.thresholds.crosswind_danger_ms,
+            )
+            atc_matrix_dict = atc_mat.to_dict()
+        except Exception as exc:
+            atc_matrix_dict = {"error": f"{type(exc).__name__}: {exc}"}
+
         return {
             "frame": frame,
             "decision": self._decision(w, pred),
+            "atc": atc_matrix_dict,
             "runways": self._runway_rows(w, pred.now),
             "forecast": self._forecast_rows(w, pred),
             "attribution": self._attribution_items(pred.now),

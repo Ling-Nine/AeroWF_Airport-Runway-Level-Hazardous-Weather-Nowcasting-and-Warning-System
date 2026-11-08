@@ -157,6 +157,13 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 if not raw_i.lstrip("-").isdigit():
                     return self._error(400, "缺少或非法的参数 i（帧序号）")
                 return self._json(self.state.snapshot(icao, int(raw_i)))
+            if path == "/api/atc":
+                icao = self._icao(query)
+                raw_i = query.get("i", ["0"])[0]
+                if not raw_i.lstrip("-").isdigit():
+                    raw_i = "0"
+                snap = self.state.snapshot(icao, int(raw_i))
+                return self._json(snap.get("atc") or {})
             if path == "/api/latency":
                 return self._json(self.state.latency(self._icao(query)))
             if path == "/api/live/status":

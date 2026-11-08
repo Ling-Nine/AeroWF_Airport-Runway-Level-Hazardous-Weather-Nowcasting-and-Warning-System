@@ -858,6 +858,8 @@ function renderAll(animated, hasSnap) {
   // 警示条排在最前：即使后面某个面板渲染抛错，它也必须先出来
   safeRender('dataWarn', renderDataWarning);
   safeRender('topbar', renderTopbar);
+  safeRender('atcDecision', renderAtcDecision);
+  safeRender('runwayRadar', renderRunwayRadar);
   safeRender('decision', () => renderDecision(animated ? S.lastLevel : null));
   // 跳变闪烁跟的是**规则口径**等级（三档、可核对），不是模型的二值概率
   const prevLevel = S.snap && S.snap.decision ? S.snap.decision.rule.level : undefined;
@@ -871,6 +873,364 @@ function renderAll(animated, hasSnap) {
   safeRender('series', renderSeries);
   safeRender('method', renderMethod);
   safeRender('liveInfo', renderLiveInfo);
+}
+
+// ------------------------------------------------------------------ ATC 跑道智能分配与雷达孪生
+
+function renderAtcDecision() {
+  const atc = S.snap ? S.snap.atc : null;
+  if (!atc || atc.error) {
+    if ($('atc-flow-val')) $('atc-flow-val').textContent = '未推导';
+    if ($('atc-mode-badge')) $('atc-mode-badge').textContent = '常态运行';
+    if ($('atc-summary')) $('atc-summary').textContent = atc && atc.error ? atc.error : '—';
+    return;
+  }
+
+  // 1. 运行流向
+  const flowVal = $('atc-flow-val');
+  if (flowVal) flowVal.textContent = atc.recommended_flow || '常规运行流';
+
+  // 2. 运行模式 Badge
+  const now = atc.now || {};
+  const badge = $('atc-mode-badge');
+  if (badge) {
+    badge.textContent = now.operational_mode_zh || '常态独立平行运行';
+    badge.className = 'mode-badge ' + (now.operational_mode || '').toLowerCase();
+  }
+
+  // 3. 跑道大换向警示
+  const warnBanner = $('atc-warning-banner');
+  const warnText = $('atc-warning-text');
+  if (warnBanner && warnText) {
+    if (atc.runway_switch_warning) {
+      warnBanner.hidden = false;
+      warnText.textContent = atc.runway_switch_warning;
+    } else {
+      warnBanner.hidden = true;
+    }
+  }
+
+  // 4. 主降跑道 (Arrival)
+  const arr = now.best_arrival;
+  if ($('atc-arr-rwy')) $('atc-arr-rwy').textContent = arr ? arr.designator : '—';
+  if ($('atc-arr-wind')) {
+    if (arr) {
+      const hwText = (arr.headwind >= 0 ? `顶风 ${num(arr.headwind, 1)}` : `顺风 ${num(arr.tailwind, 1)}`) + ' m/s';
+      const cwText = `侧风 ${num(arr.crosswind, 1)} m/s`;
+      $('atc-arr-wind').textContent = `${hwText} · ${cwText}`;
+    } else {
+      $('atc-arr-wind').textContent = '—';
+    }
+  }
+  if ($('atc-arr-status')) {
+    if (arr) {
+      $('atc-arr-status').textContent = arr.status_zh;
+      $('atc-arr-status').className = 'atc-rwy-status status-' + arr.status.toLowerCase();
+    } else {
+      $('atc-arr-status').textContent = '—';
+    }
+  }
+
+  // 5. 主起跑道 (Departure)
+  const dep = now.best_departure;
+  if ($('atc-dep-rwy')) $('atc-dep-rwy').textContent = dep ? dep.designator : '—';
+  if ($('atc-dep-wind')) {
+    if (dep) {
+      const hwText = (dep.headwind >= 0 ? `顶风 ${num(dep.headwind, 1)}` : `顺风 ${num(dep.tailwind, 1)}`) + ' m/s';
+      const cwText = `侧风 ${num(dep.crosswind, 1)} m/s`;
+      $('atc-dep-wind').textContent = `${hwText} · ${cwText}`;
+    } else {
+      $('atc-dep-wind').textContent = '—';
+    }
+  }
+  if ($('atc-dep-status')) {
+    if (dep) {
+      $('atc-dep-status').textContent = dep.status_zh;
+      $('atc-dep-status').className = 'atc-rwy-status status-' + dep.status.toLowerCase();
+    } else {
+      $('atc-dep-status').textContent = '—';
+    }
+  }
+
+  // 6. 空管简要指令
+  if ($('atc-summary')) $('atc-summary').textContent = now.operational_summary || '气象运行条件良好。';
+
+  // 7. 跑道适航排名列表
+  const evalList = $('atc-eval-list');
+  if (evalList) {
+    evalList.innerHTML = '';
+    const evals = now.all_evaluations || [];
+    evals.forEach((e) => {
+      const row = document.createElement('div');
+      row.className = 'atc-eval-row';
+      const isArr = arr && arr.designator === e.designator;
+      const isDep = dep && dep.designator === e.designator;
+      const roleTag = isArr ? '<span class="role-tag arr">降</span>' : (isDep ? '<span class="role-tag dep">起</span>' : '');
+
+      const scorePct = Math.max(0, Math.min(100, e.suitability_score));
+      row.innerHTML = `
+        <div class="eval-rwy">${roleTag}<b>${e.designator}</b> <span class="dim">(${e.heading_deg}°)</span></div>
+        <div class="eval-bar-wrap">
+          <div class="eval-bar bar-${e.status.toLowerCase()}" style="width:${scorePct}%"></div>
+        </div>
+        <div class="eval-metrics">
+          <span class="${e.headwind >= 0 ? 'text-hw' : 'text-tw'}">${e.headwind >= 0 ? '+' : '-'}${Math.abs(e.headwind).toFixed(1)}m</span>
+          <span class="text-cw">${e.crosswind.toFixed(1)}m</span>
+          <span class="eval-status status-${e.status.toLowerCase()}">${e.status_zh}</span>
+        </div>
+      `;
+      attachTip(row, `<span class="t-src">跑道端气动适航评分：${e.suitability_score} 分</span><br>${esc(e.reason)}<br>顶风/顺风: ${num(e.headwind, 2)} m/s<br>侧风分量: ${num(e.crosswind, 2)} m/s`);
+      evalList.appendChild(row);
+    });
+  }
+}
+
+function renderRunwayRadar() {
+  const canvas = $('runway-radar-canvas');
+  if (!canvas) return;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+
+  const wrap = $('radar-canvas-wrap');
+  const dpr = window.devicePixelRatio || 1;
+  const w = wrap ? wrap.clientWidth : 680;
+  const h = 320;
+
+  if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
+    canvas.width = Math.floor(w * dpr);
+    canvas.height = Math.floor(h * dpr);
+    canvas.style.width = w + 'px';
+    canvas.style.height = h + 'px';
+  }
+
+  ctx.save();
+  ctx.scale(dpr, dpr);
+  ctx.clearRect(0, 0, w, h);
+
+  const cx = w / 2;
+  const cy = h / 2;
+  const radius = Math.min(cx, cy) - 24;
+
+  const atc = S.snap ? S.snap.atc : null;
+  const now = atc ? atc.now : null;
+  const bestArr = now ? now.best_arrival : null;
+  const bestDep = now ? now.best_departure : null;
+  const evals = (now && now.all_evaluations) ? now.all_evaluations : [];
+
+  // 1. Radar background rings & grids
+  ctx.strokeStyle = 'rgba(56, 189, 248, 0.12)';
+  ctx.lineWidth = 1;
+  for (let r = 0.33; r <= 1.01; r += 0.33) {
+    ctx.beginPath();
+    ctx.arc(cx, cy, radius * r, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+
+  // Crosshairs
+  ctx.beginPath();
+  ctx.moveTo(cx - radius, cy); ctx.lineTo(cx + radius, cy);
+  ctx.moveTo(cx, cy - radius); ctx.lineTo(cx, cy + radius);
+  ctx.strokeStyle = 'rgba(56, 189, 248, 0.08)';
+  ctx.setLineDash([4, 4]);
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  // Compass Cardinal Labels (N, E, S, W)
+  ctx.font = '11px ui-monospace, monospace';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = '#00F2FE';
+  ctx.fillText('N (360°)', cx, cy - radius + 12);
+  ctx.fillStyle = 'rgba(139, 152, 165, 0.8)';
+  ctx.fillText('S (180°)', cx, cy + radius - 12);
+  ctx.fillText('E (090°)', cx + radius - 24, cy);
+  ctx.fillText('W (270°)', cx - radius + 24, cy);
+
+  // 2. Fetch Runway Headings
+  const runways = (S.snap && S.snap.runways) ? S.snap.runways : [];
+  const icao = S.snap ? S.snap.frame.icao : (S.icao || 'ZBAA');
+
+  let stripConfigs = [];
+  if (icao === 'ZBAA') {
+    stripConfigs = [
+      { heading: 180, ox: 50, oy: 0, len: radius * 1.35, wid: 16, nameA: '18L', nameB: '36R' },
+      { heading: 180, ox: -50, oy: 0, len: radius * 1.35, wid: 16, nameA: '18R', nameB: '36L' },
+      { heading: 10, ox: 10, oy: -15, len: radius * 1.25, wid: 14, nameA: '01', nameB: '19' },
+    ];
+  } else if (icao === 'ZBAD') {
+    stripConfigs = [
+      { heading: 10, ox: -65, oy: 0, len: radius * 1.35, wid: 16, nameA: '01L', nameB: '19R' },
+      { heading: 170, ox: 10, oy: 0, len: radius * 1.35, wid: 16, nameA: '17L', nameB: '35R' },
+      { heading: 170, ox: 65, oy: 0, len: radius * 1.35, wid: 16, nameA: '17R', nameB: '35L' },
+      { heading: 110, ox: 0, oy: -30, len: radius * 1.2, wid: 15, nameA: '11L', nameB: '29R' },
+    ];
+  } else if (icao === 'ZSPD') {
+    stripConfigs = [
+      { heading: 160, ox: -80, oy: 0, len: radius * 1.3, wid: 15, nameA: '16L', nameB: '34R' },
+      { heading: 160, ox: -30, oy: 0, len: radius * 1.3, wid: 15, nameA: '16R', nameB: '34L' },
+      { heading: 170, ox: 30, oy: 0, len: radius * 1.3, wid: 15, nameA: '17L', nameB: '35R' },
+      { heading: 170, ox: 80, oy: 0, len: radius * 1.3, wid: 15, nameA: '17R', nameB: '35L' },
+    ];
+  } else {
+    stripConfigs = [
+      { heading: 180, ox: -35, oy: 0, len: radius * 1.3, wid: 16, nameA: '18L', nameB: '36R' },
+      { heading: 180, ox: 35, oy: 0, len: radius * 1.3, wid: 16, nameA: '18R', nameB: '36L' },
+    ];
+  }
+
+  // Draw each runway strip
+  stripConfigs.forEach((cfg) => {
+    ctx.save();
+    ctx.translate(cx + cfg.ox, cy + cfg.oy);
+    const rad = (cfg.heading - 90) * Math.PI / 180;
+    ctx.rotate(rad);
+
+    const halfLen = cfg.len / 2;
+    const halfWid = cfg.wid / 2;
+
+    const isArrA = bestArr && bestArr.designator === cfg.nameA;
+    const isArrB = bestArr && bestArr.designator === cfg.nameB;
+    const isDepA = bestDep && bestDep.designator === cfg.nameA;
+    const isDepB = bestDep && bestDep.designator === cfg.nameB;
+
+    ctx.fillStyle = (isArrA || isArrB) ? 'rgba(16, 185, 129, 0.16)' : 'rgba(21, 28, 40, 0.85)';
+    ctx.strokeStyle = (isArrA || isArrB) ? '#10B981' : ((isDepA || isDepB) ? '#38BDF8' : 'rgba(71, 85, 105, 0.7)');
+    ctx.lineWidth = (isArrA || isArrB || isDepA || isDepB) ? 2.5 : 1.2;
+
+    if (isArrA || isArrB) {
+      ctx.shadowColor = '#10B981';
+      ctx.shadowBlur = 10;
+    } else if (isDepA || isDepB) {
+      ctx.shadowColor = '#38BDF8';
+      ctx.shadowBlur = 8;
+    }
+
+    ctx.fillRect(-halfLen, -halfWid, cfg.len, cfg.wid);
+    ctx.strokeRect(-halfLen, -halfWid, cfg.len, cfg.wid);
+    ctx.shadowBlur = 0;
+
+    // Runway Centerline dashes
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.7)';
+    ctx.lineWidth = 1.5;
+    ctx.setLineDash([8, 6]);
+    ctx.beginPath();
+    ctx.moveTo(-halfLen + 15, 0);
+    ctx.lineTo(halfLen - 15, 0);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    // Threshold piano markings
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.85)';
+    for (let py = -halfWid + 3; py <= halfWid - 3; py += 3) {
+      ctx.fillRect(-halfLen + 2, py, 6, 1.5);
+      ctx.fillRect(halfLen - 8, py, 6, 1.5);
+    }
+
+    // Runway Designator Labels
+    ctx.font = 'bold 11px ui-monospace, monospace';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+
+    // Label A
+    ctx.save();
+    ctx.translate(-halfLen - 14, 0);
+    ctx.rotate(-rad);
+    if (isArrA || isDepA) {
+      ctx.fillStyle = isArrA ? '#10B981' : '#38BDF8';
+      ctx.fillRect(-15, -9, 30, 18);
+      ctx.fillStyle = '#070C16';
+    } else {
+      ctx.fillStyle = '#E2E8F0';
+    }
+    ctx.fillText(cfg.nameA, 0, 0);
+    ctx.restore();
+
+    // Label B
+    ctx.save();
+    ctx.translate(halfLen + 14, 0);
+    ctx.rotate(-rad);
+    if (isArrB || isDepB) {
+      ctx.fillStyle = isArrB ? '#10B981' : '#38BDF8';
+      ctx.fillRect(-15, -9, 30, 18);
+      ctx.fillStyle = '#070C16';
+    } else {
+      ctx.fillStyle = '#E2E8F0';
+    }
+    ctx.fillText(cfg.nameB, 0, 0);
+    ctx.restore();
+
+    ctx.restore();
+  });
+
+  // 3. Draw Wind Vector Arrow
+  let windSpeed = 0;
+  let windDir = 0;
+  if (bestArr) {
+    windSpeed = bestArr.wind_speed;
+    windDir = bestArr.wind_dir;
+  } else if (runways.length > 0 && runways[0].wind_speed != null) {
+    windSpeed = runways[0].wind_speed;
+    windDir = runways[0].wind_dir || 0;
+  }
+
+  // Update Top HUD pills
+  if ($('hud-wind')) $('hud-wind').textContent = `风场: ${num(windSpeed, 1)} m/s`;
+  if ($('hud-dir')) $('hud-dir').textContent = `风向: ${num(windDir, 0)}°`;
+  const maxCw = Math.max(...runways.map(r => r.abs_crosswind || 0), 0);
+  if ($('hud-cross')) $('hud-cross').textContent = `侧风: ${num(maxCw, 1)} m/s`;
+
+  if (windSpeed > 0.1) {
+    const windRad = (windDir - 90) * Math.PI / 180;
+    const arrowLen = Math.min(radius * 0.9, 45 + windSpeed * 8);
+    const fromX = cx + Math.cos(windRad) * (radius - 8);
+    const fromY = cy + Math.sin(windRad) * (radius - 8);
+    const toX = fromX - Math.cos(windRad) * arrowLen;
+    const toY = fromY - Math.sin(windRad) * arrowLen;
+
+    ctx.save();
+    ctx.strokeStyle = '#00F2FE';
+    ctx.fillStyle = '#00F2FE';
+    ctx.lineWidth = 3;
+    ctx.shadowColor = '#00F2FE';
+    ctx.shadowBlur = 10;
+
+    ctx.beginPath();
+    ctx.moveTo(fromX, fromY);
+    ctx.lineTo(toX, toY);
+    ctx.stroke();
+
+    const headLen = 12;
+    const arrowAngle = Math.atan2(toY - fromY, toX - fromX);
+    ctx.beginPath();
+    ctx.moveTo(toX, toY);
+    ctx.lineTo(toX - headLen * Math.cos(arrowAngle - Math.PI / 6), toY - headLen * Math.sin(arrowAngle - Math.PI / 6));
+    ctx.lineTo(toX - headLen * Math.cos(arrowAngle + Math.PI / 6), toY - headLen * Math.sin(arrowAngle + Math.PI / 6));
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.shadowBlur = 0;
+    ctx.font = 'bold 11px ui-monospace, monospace';
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#070C16';
+    ctx.fillRect(fromX - 34, fromY - 18, 68, 16);
+    ctx.strokeStyle = '#00F2FE';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(fromX - 34, fromY - 18, 68, 16);
+    ctx.fillStyle = '#00F2FE';
+    ctx.fillText(`${num(windSpeed, 1)}m/s ${num(windDir, 0)}°`, fromX, fromY - 6);
+
+    ctx.restore();
+  }
+
+  // Radar Legend in bottom-left corner
+  ctx.font = '10px sans-serif';
+  ctx.textAlign = 'left';
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.6)';
+  ctx.fillText('● 绿色: 主降推荐 (迎风优先)', 12, h - 30);
+  ctx.fillText('● 蓝色: 主起推荐', 12, h - 18);
+  ctx.fillText('● 虚线: 跑道中线 · 箭头: 风向来流', 12, h - 6);
+
+  ctx.restore();
 }
 
 // ------------------------------------------------------------------ ② 主判定卡

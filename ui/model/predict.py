@@ -77,6 +77,7 @@ class Prediction:
     latency_ms: float = 0.0
     #: 输入体检是否通过。False 时**模型没有参与**，各时程等级均为 -1。
     data_ok: bool = True
+    forecast_vectors: Optional[np.ndarray] = None
 
     @property
     def p_adverse(self) -> float:
@@ -220,7 +221,8 @@ class TorchPredictor:
                 fcs.append(self._horizon_risk(w, state, horizon_steps=steps,
                                               exo_carried=True))
             out.append(Prediction(probabilities=[float(probs[i][0]), float(probs[i][1])],
-                                  now=now, forecast=fcs, latency_ms=elapsed_ms))
+                                  now=now, forecast=fcs, latency_ms=elapsed_ms,
+                                  forecast_vectors=fc_ms[i, : w.num_runways, :, :]))
         return out
 
     def _unjudged(self, w: Window, latency_ms: float) -> Prediction:

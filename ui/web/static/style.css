@@ -2,21 +2,25 @@
    设计基线见 docs/UI设计.md。零外链、零 CDN、零构建。 */
 
 :root {
-  --bg:        #070A0F;
-  --panel:     #111823;
-  --panel-2:   #0D131C;
-  --line:      #1E2A38;
-  --text:      #E6EDF3;
-  --muted:     #8B98A5;
+  --bg:        #050811;
+  --panel:     rgba(13, 22, 40, 0.78);
+  --panel-2:   rgba(9, 15, 28, 0.88);
+  --panel-glow: rgba(56, 189, 248, 0.12);
+  --line:      rgba(56, 189, 248, 0.16);
+  --line-bright: rgba(56, 189, 248, 0.38);
+  --text:      #F8FAFC;
+  --muted:     #94A3B8;
 
-  --danger:     #FF4D4F;
-  --restricted: #FFB020;
-  --normal:     #35C759;
+  --danger:     #EF4444;
+  --restricted: #F59E0B;
+  --normal:     #10B981;
+  --cyan:       #00F2FE;
+  --cyan-glow:  rgba(0, 242, 254, 0.35);
 
-  --model: #A56BFF;   /* 模型输出 */
-  --phys:  #3B9DFF;   /* 物理计算 */
-  --rule:  #FF9A3C;   /* 规则阈值 */
-  --const: #8B98A5;   /* 外部常量 */
+  --model: #818CF8;   /* 模型输出：科技紫蓝 */
+  --phys:  #38BDF8;   /* 物理计算：冰晶青蓝 */
+  --rule:  #F59E0B;   /* 规则阈值：警示琥珀 */
+  --const: #64748B;   /* 外部常量 */
 
   /* 天气现象的专用色 —— **刻意避开红/黄/绿三档**：那三档表示"运行限制的严重度"，
      而天气现象只回答"现在是什么天气"，两者不是同一个轴。用它自己的两个色，
@@ -294,23 +298,332 @@ html, body {
 .chip[hidden] { display: none; }
 .pulse[hidden] { display: none; }
 
-/* ---------------------------------------------------------------- 主网格 */
+/* ---------------------------------------------------------------- 主网格与四象限座舱布局 */
 
 #grid {
   display: grid;
-  grid-template-columns: 366px minmax(0, 1fr) 330px;
-  gap: 8px;
+  grid-template-columns: 380px minmax(0, 1fr) 360px;
+  gap: 10px;
   min-height: 0;
+  overflow: hidden;
+}
+
+.col-left, .col-center, .col-right {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-height: 0;
+  overflow-y: auto;
 }
 
 .panel {
   background: var(--panel);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  border: 1px solid var(--line);
+  box-shadow: 0 4px 20px 0 rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.04);
+  border-radius: 8px;
+  padding: 12px 14px;
+  overflow: auto;
+  min-height: 0;
+  transition: border-color .2s, box-shadow .2s;
+}
+.panel:hover {
+  border-color: var(--line-bright);
+  box-shadow: 0 6px 24px 0 rgba(0, 0, 0, 0.55), 0 0 16px var(--panel-glow);
+}
+
+/* ================================================================
+   ⚡ ATC 跑道智能分配决策与雷达孪生样式
+   ================================================================ */
+
+.panel-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  border-bottom: 1px solid var(--line);
+  padding-bottom: 8px;
+  margin-bottom: 10px;
+}
+.panel-header h2 {
+  margin: 0;
+  border: none;
+  padding: 0;
+}
+
+.mode-badge {
+  font-family: var(--sans);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 12px;
+  border: 1px solid rgba(16, 185, 129, 0.4);
+  background: rgba(16, 185, 129, 0.12);
+  color: #10B981;
+  text-shadow: 0 0 8px rgba(16, 185, 129, 0.5);
+  letter-spacing: .5px;
+}
+.mode-badge.crosswind_mitigation {
+  border-color: rgba(56, 189, 248, 0.5);
+  background: rgba(56, 189, 248, 0.15);
+  color: #38BDF8;
+  text-shadow: 0 0 8px rgba(56, 189, 248, 0.5);
+}
+.mode-badge.single_runway_ops {
+  border-color: rgba(245, 158, 11, 0.5);
+  background: rgba(245, 158, 11, 0.15);
+  color: #F59E0B;
+  text-shadow: 0 0 8px rgba(245, 158, 11, 0.5);
+}
+.mode-badge.severe_suspend {
+  border-color: rgba(239, 68, 68, 0.6);
+  background: rgba(239, 68, 68, 0.2);
+  color: #EF4444;
+  text-shadow: 0 0 12px rgba(239, 68, 68, 0.8);
+  animation: pulse-danger 1.5s infinite;
+}
+@keyframes pulse-danger {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.85; transform: scale(1.02); }
+}
+
+.atc-warn-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  background: linear-gradient(90deg, rgba(239, 68, 68, 0.2), rgba(245, 158, 11, 0.15));
+  border: 1px solid #EF4444;
+  border-radius: 6px;
+  padding: 8px 12px;
+  margin-bottom: 10px;
+  color: #FCA5A5;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.4;
+  box-shadow: 0 0 14px rgba(239, 68, 68, 0.35);
+}
+.atc-warn-banner .warn-pulse {
+  font-size: 15px;
+  animation: pulse-danger 1s infinite;
+}
+
+.atc-flow-box {
+  background: var(--panel-2);
   border: 1px solid var(--line);
   border-radius: 6px;
   padding: 10px 12px;
-  overflow: auto;
-  min-height: 0;
 }
+.atc-flow-title {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 8px;
+  font-size: 12px;
+}
+.atc-flow-val {
+  font-family: var(--mono);
+  font-weight: 700;
+  font-size: 13px;
+  color: #38BDF8;
+  letter-spacing: .5px;
+}
+
+.atc-ops-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+.atc-op-card {
+  background: rgba(15, 23, 42, 0.7);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 8px 10px;
+  text-align: center;
+  transition: all .2s;
+}
+.atc-op-card.arr {
+  border-left: 3px solid #10B981;
+}
+.atc-op-card.dep {
+  border-left: 3px solid #38BDF8;
+}
+.atc-op-tag {
+  font-size: 10px;
+  color: var(--muted);
+  font-weight: 600;
+  letter-spacing: .5px;
+}
+.atc-rwy-num {
+  font-family: var(--mono);
+  font-size: 26px;
+  font-weight: 800;
+  color: #FFFFFF;
+  margin: 2px 0;
+  text-shadow: 0 0 12px rgba(255, 255, 255, 0.3);
+}
+.atc-op-card.arr .atc-rwy-num {
+  color: #10B981;
+  text-shadow: 0 0 12px rgba(16, 185, 129, 0.4);
+}
+.atc-op-card.dep .atc-rwy-num {
+  color: #38BDF8;
+  text-shadow: 0 0 12px rgba(56, 189, 248, 0.4);
+}
+.atc-rwy-wind {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--muted);
+}
+.atc-rwy-status {
+  display: inline-block;
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 3px;
+  margin-top: 4px;
+}
+.atc-rwy-status.status-optimal {
+  background: rgba(16, 185, 129, 0.2);
+  color: #10B981;
+}
+.atc-rwy-status.status-available {
+  background: rgba(56, 189, 248, 0.2);
+  color: #38BDF8;
+}
+.atc-rwy-status.status-restricted {
+  background: rgba(245, 158, 11, 0.2);
+  color: #F59E0B;
+}
+.atc-rwy-status.status-prohibited {
+  background: rgba(239, 68, 68, 0.25);
+  color: #EF4444;
+}
+
+.atc-summary-text {
+  font-size: 12px;
+  color: #E2E8F0;
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  padding: 8px 10px;
+  line-height: 1.5;
+}
+
+.atc-eval-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.atc-eval-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 4px 8px;
+  font-size: 11px;
+}
+.eval-rwy {
+  font-family: var(--mono);
+  font-weight: 600;
+  min-width: 75px;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.role-tag {
+  font-size: 9px;
+  padding: 0 3px;
+  border-radius: 2px;
+  font-weight: 700;
+}
+.role-tag.arr { background: #10B981; color: #070C16; }
+.role-tag.dep { background: #38BDF8; color: #070C16; }
+
+.eval-bar-wrap {
+  flex: 1;
+  height: 6px;
+  background: rgba(30, 41, 59, 0.8);
+  border-radius: 3px;
+  overflow: hidden;
+}
+.eval-bar {
+  height: 100%;
+  border-radius: 3px;
+  transition: width .3s;
+}
+.eval-bar.bar-optimal { background: #10B981; box-shadow: 0 0 6px rgba(16, 185, 129, 0.6); }
+.eval-bar.bar-available { background: #38BDF8; }
+.eval-bar.bar-restricted { background: #F59E0B; }
+.eval-bar.bar-prohibited { background: #EF4444; }
+
+.eval-metrics {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--mono);
+  font-size: 10.5px;
+}
+.text-hw { color: #10B981; font-weight: 600; }
+.text-tw { color: #EF4444; font-weight: 600; }
+.text-cw { color: #38BDF8; }
+.eval-status {
+  font-size: 9.5px;
+  padding: 1px 4px;
+  border-radius: 2px;
+}
+.eval-status.status-optimal { color: #10B981; }
+.eval-status.status-available { color: #38BDF8; }
+.eval-status.status-restricted { color: #F59E0B; }
+.eval-status.status-prohibited { color: #EF4444; }
+
+/* 🌐 AeroTwin 雷达面板样式 */
+.panel-radar {
+  padding: 10px 12px;
+  background: radial-gradient(circle at center, rgba(14, 30, 58, 0.6) 0%, rgba(7, 13, 24, 0.85) 100%);
+  position: relative;
+}
+.radar-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 6px;
+}
+.radar-top h2 {
+  margin: 0;
+  border: none;
+  padding: 0;
+}
+.radar-hud-stats {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.hud-pill {
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 600;
+  background: rgba(15, 23, 42, 0.8);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 3px 8px;
+  color: #00F2FE;
+  box-shadow: 0 0 8px rgba(0, 242, 254, 0.2);
+}
+.radar-canvas-container {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  width: 100%;
+  height: 320px;
+  overflow: hidden;
+  position: relative;
+}
+#runway-radar-canvas {
+  border-radius: 6px;
+}
+
 .panel h2 {
   margin: 0 0 10px 0;
   font-size: 13px;
