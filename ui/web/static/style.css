@@ -46,19 +46,28 @@
 html, body {
   margin: 0;
   padding: 0;
-  background: var(--bg);
+  background: radial-gradient(circle at 50% 0%, rgba(14, 165, 233, 0.12) 0%, rgba(3, 7, 18, 0.98) 75%), #030712;
+  background-image: linear-gradient(rgba(56, 189, 248, 0.04) 1px, transparent 1px),
+                    linear-gradient(90deg, rgba(56, 189, 248, 0.04) 1px, transparent 1px);
+  background-size: 36px 36px;
   color: var(--text);
   font-family: var(--sans);
   font-size: 14px;
-  overflow: hidden;
-  height: 100%;
+  min-height: 100vh;
+  overflow-x: hidden;
 }
+
+/* 现代流光滚动条，彻底摒弃丑陋原生滚动条 */
+::-webkit-scrollbar { width: 6px; height: 6px; }
+::-webkit-scrollbar-track { background: rgba(9, 15, 28, 0.5); border-radius: 4px; }
+::-webkit-scrollbar-thumb { background: rgba(56, 189, 248, 0.28); border-radius: 4px; }
+::-webkit-scrollbar-thumb:hover { background: rgba(0, 242, 254, 0.6); }
 
 .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
 .dim  { color: var(--muted); }
 .hint { color: var(--muted); font-size: 11px; font-weight: 400; margin-left: 8px; }
 
-/* 顶栏挤不下时优先隐藏次要信息，保证模式切换与按钮始终可见 */
+/* 顶栏响应式 */
 @media (max-width: 1700px) {
   #window-span, #tl-hint { display: none; }
 }
@@ -68,13 +77,70 @@ html, body {
 }
 
 #app {
-  display: grid;
-  /* 顶栏由固定 52px 改为内容自适应：加高后不必在几个断点里各改一遍 */
-  grid-template-rows: auto 1fr 276px 30px;
-  grid-template-columns: 1fr;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 16px;
+  min-height: 100vh;
+  box-sizing: border-box;
+}
+
+/* ================================================================
+   ② 导航视图标签页 (View Tabs)
+   ================================================================ */
+
+.view-tabs {
+  display: flex;
+  align-items: center;
   gap: 8px;
-  padding: 8px;
-  height: 100vh;
+  background: rgba(11, 19, 36, 0.75);
+  backdrop-filter: blur(16px);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 5px 8px;
+  flex-shrink: 0;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
+}
+.vtab {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 15px;
+  border-radius: 7px;
+  background: transparent;
+  border: 1px solid transparent;
+  color: var(--muted);
+  cursor: pointer;
+  transition: all .2s;
+  font-family: var(--sans);
+  font-size: 13px;
+  font-weight: 500;
+}
+.vtab:hover {
+  color: #FFFFFF;
+  background: rgba(56, 189, 248, 0.08);
+}
+.vtab.active {
+  color: #FFFFFF;
+  background: linear-gradient(135deg, rgba(14, 165, 233, 0.28), rgba(6, 182, 212, 0.16));
+  border-color: rgba(56, 189, 248, 0.45);
+  box-shadow: 0 0 16px rgba(56, 189, 248, 0.3);
+  font-weight: 600;
+}
+.vtab-icon { font-size: 14px; }
+.vtab-badge {
+  font-size: 9.5px;
+  background: #00F2FE;
+  color: #030712;
+  font-weight: 800;
+  padding: 1px 5px;
+  border-radius: 4px;
+  letter-spacing: .5px;
+}
+.vtab-sub {
+  font-size: 10px;
+  color: var(--muted);
+  font-family: var(--mono);
 }
 
 /* ---------------------------------------------------------------- ① 顶栏 */
@@ -302,18 +368,41 @@ html, body {
 
 #grid {
   display: grid;
-  grid-template-columns: 380px minmax(0, 1fr) 360px;
-  gap: 10px;
-  min-height: 0;
-  overflow: hidden;
+  grid-template-columns: 390px minmax(0, 1fr) 370px;
+  gap: 14px;
+  flex: 1 1 auto;
+  min-height: 480px;
 }
 
 .col-left, .col-center, .col-right {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 12px;
   min-height: 0;
-  overflow-y: auto;
+}
+
+/* 视图自适应规则：彻底告别拥挤 */
+#grid[data-view="forecast"] {
+  grid-template-columns: 1fr;
+}
+#grid[data-view="forecast"] .col-left,
+#grid[data-view="forecast"] .col-right,
+#grid[data-view="forecast"] #panel-radar {
+  display: none !important;
+}
+#grid[data-view="forecast"] #panel-runways {
+  min-height: 520px;
+}
+
+#grid[data-view="attribution"] {
+  grid-template-columns: 1fr 1fr;
+}
+#grid[data-view="attribution"] .col-center {
+  display: none !important;
+}
+
+#grid[data-view="all"] {
+  grid-template-columns: 390px minmax(0, 1fr) 370px;
 }
 
 .panel {
@@ -616,7 +705,7 @@ html, body {
   justify-content: center;
   align-items: center;
   width: 100%;
-  height: 320px;
+  height: 440px;
   overflow: hidden;
   position: relative;
 }

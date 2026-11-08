@@ -155,6 +155,8 @@ async function boot() {
   $('btn-drawer-close').onclick = () => toggleDrawer(false);
   $('btn-play').onclick = () => setPlaying(!S.playing);
   $('btn-speed').onclick = () => cycleSpeed();
+  initViewTabs();
+  startRadarLoop();
   $('btn-bookmark').onclick = () => jumpBookmark();
 
   // 模式切换
@@ -985,6 +987,38 @@ function renderAtcDecision() {
   }
 }
 
+// ------------------------------------------------------------------ AeroTwin 空间雷达粒子流场引擎
+
+const _particles = [];
+const NUM_PARTICLES = 80;
+let _radarAnimId = null;
+
+function _initParticles(cx, cy, radius) {
+  _particles.length = 0;
+  for (let i = 0; i < NUM_PARTICLES; i++) {
+    const r = Math.sqrt(Math.random()) * radius * 0.95;
+    const theta = Math.random() * Math.PI * 2;
+    _particles.push({
+      x: cx + r * Math.cos(theta),
+      y: cy + r * Math.sin(theta),
+      age: Math.random() * 80,
+      maxAge: 60 + Math.random() * 60,
+      speed: 0.8 + Math.random() * 1.5,
+      len: 8 + Math.random() * 16,
+      opacity: 0.2 + Math.random() * 0.6,
+    });
+  }
+}
+
+function startRadarLoop() {
+  if (_radarAnimId) cancelAnimationFrame(_radarAnimId);
+  function loop() {
+    renderRunwayRadar();
+    _radarAnimId = requestAnimationFrame(loop);
+  }
+  _radarAnimId = requestAnimationFrame(loop);
+}
+
 function renderRunwayRadar() {
   const canvas = $('runway-radar-canvas');
   if (!canvas) return;
@@ -993,8 +1027,8 @@ function renderRunwayRadar() {
 
   const wrap = $('radar-canvas-wrap');
   const dpr = window.devicePixelRatio || 1;
-  const w = wrap ? wrap.clientWidth : 680;
-  const h = 320;
+  const w = wrap ? Math.max(wrap.clientWidth, 600) : 680;
+  const h = wrap ? Math.max(wrap.clientHeight, 360) : 360;
 
   if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
     canvas.width = Math.floor(w * dpr);
@@ -1009,18 +1043,43 @@ function renderRunwayRadar() {
 
   const cx = w / 2;
   const cy = h / 2;
-  const radius = Math.min(cx, cy) - 24;
+  const radius = Math.min(cx, cy) - 26;
+
+  if (_particles.length === 0) {
+    _initParticles(cx, cy, radius);
+  }
 
   const atc = S.snap ? S.snap.atc : null;
   const now = atc ? atc.now : null;
   const bestArr = now ? now.best_arrival : null;
   const bestDep = now ? now.best_departure : null;
   const evals = (now && now.all_evaluations) ? now.all_evaluations : [];
+  const runways = (S.snap && S.snap.runways) ? S.snap.runways : [];
+  const icao = S.snap ? S.snap.frame.icao : (S.icao || 'ZBAA');
 
-  // 1. Radar background rings & grids
-  ctx.strokeStyle = 'rgba(56, 189, 248, 0.12)';
+  let windSpeed = 0;
+  let windDir = 0;
+  if (bestArr) {
+    windSpeed = bestArr.wind_speed;
+    windDir = bestArr.wind_dir;
+  } else if (runways.length > 0 && runways[0].wind_speed != null) {
+    windSpeed = runways[0].wind_speed;
+    windDir = runways[0].wind_dir || 0;
+  }
+
+  // 1. Radar background glow & concentric range rings
+  const bgGrad = ctx.createRadialGradient(cx, cy, 10, cx, cy, radius);
+  bgGrad.addColorStop(0, 'rgba(14, 165, 233, 0.08)');
+  bgGrad.addColorStop(0.7, 'rgba(15, 23, 42, 0.45)');
+  bgGrad.addColorStop(1, 'rgba(5, 8, 17, 0.9)');
+  ctx.fillStyle = bgGrad;
+  ctx.beginPath();
+  ctx.arc(cx, cy, radius, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.strokeStyle = 'rgba(56, 189, 248, 0.16)';
   ctx.lineWidth = 1;
-  for (let r = 0.33; r <= 1.01; r += 0.33) {
+  for (let r of [0.33, 0.66, 1.0]) {
     ctx.beginPath();
     ctx.arc(cx, cy, radius * r, 0, Math.PI * 2);
     ctx.stroke();
@@ -1030,55 +1089,101 @@ function renderRunwayRadar() {
   ctx.beginPath();
   ctx.moveTo(cx - radius, cy); ctx.lineTo(cx + radius, cy);
   ctx.moveTo(cx, cy - radius); ctx.lineTo(cx, cy + radius);
-  ctx.strokeStyle = 'rgba(56, 189, 248, 0.08)';
-  ctx.setLineDash([4, 4]);
+  ctx.strokeStyle = 'rgba(56, 189, 248, 0.1)';
+  ctx.setLineDash([4, 6]);
   ctx.stroke();
   ctx.setLineDash([]);
 
+  // 2. Rotating Radar Sweep Line
+  const sweepAngle = ((Date.now() / 35) % 360) * Math.PI / 180;
+  const sweepX = cx + Math.cos(sweepAngle) * radius;
+  const sweepY = cy + Math.sin(sweepAngle) * radius;
+  const sweepGrad = ctx.createLinearGradient(cx, cy, sweepX, sweepY);
+  sweepGrad.addColorStop(0, 'rgba(56, 189, 248, 0)');
+  sweepGrad.addColorStop(0.8, 'rgba(56, 189, 248, 0.18)');
+  sweepGrad.addColorStop(1, 'rgba(0, 242, 254, 0.45)');
+  ctx.strokeStyle = sweepGrad;
+  ctx.lineWidth = 1.8;
+  ctx.beginPath();
+  ctx.moveTo(cx, cy);
+  ctx.lineTo(sweepX, sweepY);
+  ctx.stroke();
+
+  // 3. Dynamic Wind Particle Flow
+  if (windSpeed > 0.1) {
+    // Meteorological wind from windDir, blowing towards (windDir + 180)
+    // Canvas angle: (windDir - 90) + 180 = windDir + 90
+    const flowRad = ((windDir + 180) - 90) * Math.PI / 180;
+    const flowVx = Math.cos(flowRad);
+    const flowVy = Math.sin(flowRad);
+    const vScale = Math.min(4.5, 0.8 + windSpeed * 0.25);
+
+    ctx.lineWidth = 1.5;
+    for (let p of _particles) {
+      p.x += flowVx * p.speed * vScale;
+      p.y += flowVy * p.speed * vScale;
+      p.age++;
+
+      const dist = Math.hypot(p.x - cx, p.y - cy);
+      if (dist > radius || p.age > p.maxAge) {
+        // Respawn on the windward side arc
+        const spawnAngle = ((windDir - 90) + (Math.random() - 0.5) * 120) * Math.PI / 180;
+        const spawnDist = radius * (0.6 + Math.random() * 0.38);
+        p.x = cx + Math.cos(spawnAngle) * spawnDist;
+        p.y = cy + Math.sin(spawnAngle) * spawnDist;
+        p.age = 0;
+      }
+
+      const fade = Math.sin((p.age / p.maxAge) * Math.PI);
+      ctx.strokeStyle = `rgba(0, 242, 254, ${(p.opacity * fade * 0.6).toFixed(3)})`;
+      ctx.beginPath();
+      ctx.moveTo(p.x, p.y);
+      ctx.lineTo(p.x - flowVx * p.len, p.y - flowVy * p.len);
+      ctx.stroke();
+    }
+  }
+
   // Compass Cardinal Labels (N, E, S, W)
-  ctx.font = '11px ui-monospace, monospace';
+  ctx.font = 'bold 11px ui-monospace, monospace';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
   ctx.fillStyle = '#00F2FE';
-  ctx.fillText('N (360°)', cx, cy - radius + 12);
-  ctx.fillStyle = 'rgba(139, 152, 165, 0.8)';
-  ctx.fillText('S (180°)', cx, cy + radius - 12);
-  ctx.fillText('E (090°)', cx + radius - 24, cy);
-  ctx.fillText('W (270°)', cx - radius + 24, cy);
+  ctx.fillText('N (360°)', cx, cy - radius + 14);
+  ctx.fillStyle = 'rgba(148, 163, 184, 0.85)';
+  ctx.fillText('S (180°)', cx, cy + radius - 14);
+  ctx.fillText('E (090°)', cx + radius - 26, cy);
+  ctx.fillText('W (270°)', cx - radius + 26, cy);
 
-  // 2. Fetch Runway Headings
-  const runways = (S.snap && S.snap.runways) ? S.snap.runways : [];
-  const icao = S.snap ? S.snap.frame.icao : (S.icao || 'ZBAA');
-
+  // 4. Fetch Runway Headings & Draw Real Airfield Geometry
   let stripConfigs = [];
   if (icao === 'ZBAA') {
     stripConfigs = [
-      { heading: 180, ox: 50, oy: 0, len: radius * 1.35, wid: 16, nameA: '18L', nameB: '36R' },
-      { heading: 180, ox: -50, oy: 0, len: radius * 1.35, wid: 16, nameA: '18R', nameB: '36L' },
-      { heading: 10, ox: 10, oy: -15, len: radius * 1.25, wid: 14, nameA: '01', nameB: '19' },
+      { heading: 180, ox: 60, oy: 0, len: radius * 1.4, wid: 18, nameA: '18L', nameB: '36R' },
+      { heading: 180, ox: -60, oy: 0, len: radius * 1.4, wid: 18, nameA: '18R', nameB: '36L' },
+      { heading: 10, ox: 15, oy: -20, len: radius * 1.3, wid: 15, nameA: '01', nameB: '19' },
     ];
   } else if (icao === 'ZBAD') {
     stripConfigs = [
-      { heading: 10, ox: -65, oy: 0, len: radius * 1.35, wid: 16, nameA: '01L', nameB: '19R' },
-      { heading: 170, ox: 10, oy: 0, len: radius * 1.35, wid: 16, nameA: '17L', nameB: '35R' },
-      { heading: 170, ox: 65, oy: 0, len: radius * 1.35, wid: 16, nameA: '17R', nameB: '35L' },
-      { heading: 110, ox: 0, oy: -30, len: radius * 1.2, wid: 15, nameA: '11L', nameB: '29R' },
+      { heading: 10, ox: -75, oy: 0, len: radius * 1.4, wid: 18, nameA: '01L', nameB: '19R' },
+      { heading: 170, ox: 12, oy: 0, len: radius * 1.4, wid: 18, nameA: '17L', nameB: '35R' },
+      { heading: 170, ox: 75, oy: 0, len: radius * 1.4, wid: 18, nameA: '17R', nameB: '35L' },
+      { heading: 110, ox: 0, oy: -35, len: radius * 1.25, wid: 16, nameA: '11L', nameB: '29R' },
     ];
   } else if (icao === 'ZSPD') {
     stripConfigs = [
-      { heading: 160, ox: -80, oy: 0, len: radius * 1.3, wid: 15, nameA: '16L', nameB: '34R' },
-      { heading: 160, ox: -30, oy: 0, len: radius * 1.3, wid: 15, nameA: '16R', nameB: '34L' },
-      { heading: 170, ox: 30, oy: 0, len: radius * 1.3, wid: 15, nameA: '17L', nameB: '35R' },
-      { heading: 170, ox: 80, oy: 0, len: radius * 1.3, wid: 15, nameA: '17R', nameB: '35L' },
+      { heading: 160, ox: -95, oy: 0, len: radius * 1.35, wid: 16, nameA: '16L', nameB: '34R' },
+      { heading: 160, ox: -35, oy: 0, len: radius * 1.35, wid: 16, nameA: '16R', nameB: '34L' },
+      { heading: 170, ox: 35, oy: 0, len: radius * 1.35, wid: 16, nameA: '17L', nameB: '35R' },
+      { heading: 170, ox: 95, oy: 0, len: radius * 1.35, wid: 16, nameA: '17R', nameB: '35L' },
     ];
   } else {
     stripConfigs = [
-      { heading: 180, ox: -35, oy: 0, len: radius * 1.3, wid: 16, nameA: '18L', nameB: '36R' },
-      { heading: 180, ox: 35, oy: 0, len: radius * 1.3, wid: 16, nameA: '18R', nameB: '36L' },
+      { heading: 180, ox: -40, oy: 0, len: radius * 1.35, wid: 18, nameA: '18L', nameB: '36R' },
+      { heading: 180, ox: 40, oy: 0, len: radius * 1.35, wid: 18, nameA: '18R', nameB: '36L' },
     ];
   }
 
-  // Draw each runway strip
+  // Draw Runway Strips with glowing approach lights
   stripConfigs.forEach((cfg) => {
     ctx.save();
     ctx.translate(cx + cfg.ox, cy + cfg.oy);
@@ -1093,16 +1198,17 @@ function renderRunwayRadar() {
     const isDepA = bestDep && bestDep.designator === cfg.nameA;
     const isDepB = bestDep && bestDep.designator === cfg.nameB;
 
-    ctx.fillStyle = (isArrA || isArrB) ? 'rgba(16, 185, 129, 0.16)' : 'rgba(21, 28, 40, 0.85)';
-    ctx.strokeStyle = (isArrA || isArrB) ? '#10B981' : ((isDepA || isDepB) ? '#38BDF8' : 'rgba(71, 85, 105, 0.7)');
-    ctx.lineWidth = (isArrA || isArrB || isDepA || isDepB) ? 2.5 : 1.2;
+    // Runway Body Tarmac
+    ctx.fillStyle = (isArrA || isArrB) ? 'rgba(16, 185, 129, 0.2)' : 'rgba(15, 23, 42, 0.9)';
+    ctx.strokeStyle = (isArrA || isArrB) ? '#10B981' : ((isDepA || isDepB) ? '#00F2FE' : 'rgba(71, 85, 105, 0.8)');
+    ctx.lineWidth = (isArrA || isArrB || isDepA || isDepB) ? 2.8 : 1.4;
 
     if (isArrA || isArrB) {
       ctx.shadowColor = '#10B981';
-      ctx.shadowBlur = 10;
+      ctx.shadowBlur = 14;
     } else if (isDepA || isDepB) {
-      ctx.shadowColor = '#38BDF8';
-      ctx.shadowBlur = 8;
+      ctx.shadowColor = '#00F2FE';
+      ctx.shadowBlur = 10;
     }
 
     ctx.fillRect(-halfLen, -halfWid, cfg.len, cfg.wid);
@@ -1110,49 +1216,76 @@ function renderRunwayRadar() {
     ctx.shadowBlur = 0;
 
     // Runway Centerline dashes
-    ctx.strokeStyle = 'rgba(255, 255, 255, 0.7)';
-    ctx.lineWidth = 1.5;
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.8)';
+    ctx.lineWidth = 1.6;
     ctx.setLineDash([8, 6]);
     ctx.beginPath();
-    ctx.moveTo(-halfLen + 15, 0);
-    ctx.lineTo(halfLen - 15, 0);
+    ctx.moveTo(-halfLen + 18, 0);
+    ctx.lineTo(halfLen - 18, 0);
     ctx.stroke();
     ctx.setLineDash([]);
 
     // Threshold piano markings
-    ctx.fillStyle = 'rgba(255, 255, 255, 0.85)';
-    for (let py = -halfWid + 3; py <= halfWid - 3; py += 3) {
-      ctx.fillRect(-halfLen + 2, py, 6, 1.5);
-      ctx.fillRect(halfLen - 8, py, 6, 1.5);
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.9)';
+    for (let py = -halfWid + 3; py <= halfWid - 3; py += 3.5) {
+      ctx.fillRect(-halfLen + 3, py, 7, 1.8);
+      ctx.fillRect(halfLen - 10, py, 7, 1.8);
     }
 
-    // Runway Designator Labels
+    // Approach Lighting Cone (if Arrival)
+    if (isArrA) {
+      const coneGrad = ctx.createLinearGradient(-halfLen, 0, -halfLen - 60, 0);
+      coneGrad.addColorStop(0, 'rgba(16, 185, 129, 0.45)');
+      coneGrad.addColorStop(1, 'rgba(16, 185, 129, 0)');
+      ctx.fillStyle = coneGrad;
+      ctx.beginPath();
+      ctx.moveTo(-halfLen, -halfWid);
+      ctx.lineTo(-halfLen - 60, -halfWid * 2.5);
+      ctx.lineTo(-halfLen - 60, halfWid * 2.5);
+      ctx.lineTo(-halfLen, halfWid);
+      ctx.closePath();
+      ctx.fill();
+    } else if (isArrB) {
+      const coneGrad = ctx.createLinearGradient(halfLen, 0, halfLen + 60, 0);
+      coneGrad.addColorStop(0, 'rgba(16, 185, 129, 0.45)');
+      coneGrad.addColorStop(1, 'rgba(16, 185, 129, 0)');
+      ctx.fillStyle = coneGrad;
+      ctx.beginPath();
+      ctx.moveTo(halfLen, -halfWid);
+      ctx.lineTo(halfLen + 60, -halfWid * 2.5);
+      ctx.lineTo(halfLen + 60, halfWid * 2.5);
+      ctx.lineTo(halfLen, halfWid);
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    // Runway Designator Badges
     ctx.font = 'bold 11px ui-monospace, monospace';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
 
-    // Label A
+    // End A
     ctx.save();
-    ctx.translate(-halfLen - 14, 0);
+    ctx.translate(-halfLen - 16, 0);
     ctx.rotate(-rad);
     if (isArrA || isDepA) {
-      ctx.fillStyle = isArrA ? '#10B981' : '#38BDF8';
-      ctx.fillRect(-15, -9, 30, 18);
-      ctx.fillStyle = '#070C16';
+      ctx.fillStyle = isArrA ? '#10B981' : '#00F2FE';
+      ctx.fillRect(-17, -10, 34, 20);
+      ctx.fillStyle = '#050811';
     } else {
       ctx.fillStyle = '#E2E8F0';
     }
     ctx.fillText(cfg.nameA, 0, 0);
     ctx.restore();
 
-    // Label B
+    // End B
     ctx.save();
-    ctx.translate(halfLen + 14, 0);
+    ctx.translate(halfLen + 16, 0);
     ctx.rotate(-rad);
     if (isArrB || isDepB) {
-      ctx.fillStyle = isArrB ? '#10B981' : '#38BDF8';
-      ctx.fillRect(-15, -9, 30, 18);
-      ctx.fillStyle = '#070C16';
+      ctx.fillStyle = isArrB ? '#10B981' : '#00F2FE';
+      ctx.fillRect(-17, -10, 34, 20);
+      ctx.fillStyle = '#050811';
     } else {
       ctx.fillStyle = '#E2E8F0';
     }
@@ -1162,26 +1295,16 @@ function renderRunwayRadar() {
     ctx.restore();
   });
 
-  // 3. Draw Wind Vector Arrow
-  let windSpeed = 0;
-  let windDir = 0;
-  if (bestArr) {
-    windSpeed = bestArr.wind_speed;
-    windDir = bestArr.wind_dir;
-  } else if (runways.length > 0 && runways[0].wind_speed != null) {
-    windSpeed = runways[0].wind_speed;
-    windDir = runways[0].wind_dir || 0;
-  }
-
-  // Update Top HUD pills
+  // 5. Update Top HUD Telemetry Tags
   if ($('hud-wind')) $('hud-wind').textContent = `风场: ${num(windSpeed, 1)} m/s`;
   if ($('hud-dir')) $('hud-dir').textContent = `风向: ${num(windDir, 0)}°`;
   const maxCw = Math.max(...runways.map(r => r.abs_crosswind || 0), 0);
   if ($('hud-cross')) $('hud-cross').textContent = `侧风: ${num(maxCw, 1)} m/s`;
 
+  // 6. Draw Giant Wind Vector Arrow
   if (windSpeed > 0.1) {
     const windRad = (windDir - 90) * Math.PI / 180;
-    const arrowLen = Math.min(radius * 0.9, 45 + windSpeed * 8);
+    const arrowLen = Math.min(radius * 0.88, 55 + windSpeed * 8);
     const fromX = cx + Math.cos(windRad) * (radius - 8);
     const fromY = cy + Math.sin(windRad) * (radius - 8);
     const toX = fromX - Math.cos(windRad) * arrowLen;
@@ -1190,16 +1313,16 @@ function renderRunwayRadar() {
     ctx.save();
     ctx.strokeStyle = '#00F2FE';
     ctx.fillStyle = '#00F2FE';
-    ctx.lineWidth = 3;
+    ctx.lineWidth = 3.5;
     ctx.shadowColor = '#00F2FE';
-    ctx.shadowBlur = 10;
+    ctx.shadowBlur = 12;
 
     ctx.beginPath();
     ctx.moveTo(fromX, fromY);
     ctx.lineTo(toX, toY);
     ctx.stroke();
 
-    const headLen = 12;
+    const headLen = 14;
     const arrowAngle = Math.atan2(toY - fromY, toX - fromX);
     ctx.beginPath();
     ctx.moveTo(toX, toY);
@@ -1211,24 +1334,24 @@ function renderRunwayRadar() {
     ctx.shadowBlur = 0;
     ctx.font = 'bold 11px ui-monospace, monospace';
     ctx.textAlign = 'center';
-    ctx.fillStyle = '#070C16';
-    ctx.fillRect(fromX - 34, fromY - 18, 68, 16);
+    ctx.fillStyle = '#050811';
+    ctx.fillRect(fromX - 38, fromY - 20, 76, 18);
     ctx.strokeStyle = '#00F2FE';
     ctx.lineWidth = 1;
-    ctx.strokeRect(fromX - 34, fromY - 18, 68, 16);
+    ctx.strokeRect(fromX - 38, fromY - 20, 76, 18);
     ctx.fillStyle = '#00F2FE';
-    ctx.fillText(`${num(windSpeed, 1)}m/s ${num(windDir, 0)}°`, fromX, fromY - 6);
+    ctx.fillText(`${num(windSpeed, 1)}m/s ${num(windDir, 0)}°`, fromX, fromY - 7);
 
     ctx.restore();
   }
 
   // Radar Legend in bottom-left corner
-  ctx.font = '10px sans-serif';
+  ctx.font = '10.5px sans-serif';
   ctx.textAlign = 'left';
-  ctx.fillStyle = 'rgba(255, 255, 255, 0.6)';
-  ctx.fillText('● 绿色: 主降推荐 (迎风优先)', 12, h - 30);
-  ctx.fillText('● 蓝色: 主起推荐', 12, h - 18);
-  ctx.fillText('● 虚线: 跑道中线 · 箭头: 风向来流', 12, h - 6);
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.7)';
+  ctx.fillText('● 绿色: 主降推荐 (迎风优先)', 14, h - 32);
+  ctx.fillText('● 青色: 主起推荐 · 粒子: 动态气动流场', 14, h - 18);
+  ctx.fillText('● 虚线: 跑道中线 · 锥体: 下滑进近通道', 14, h - 5);
 
   ctx.restore();
 }
@@ -2068,3 +2191,24 @@ boot().catch((e) => {
        python -m web --data-dir data/finetune --split test</span>
      </div>`;
 });
+
+// ------------------------------------------------------------------ 视图切换导览
+
+function initViewTabs() {
+  const tabs = document.querySelectorAll('.vtab');
+  const grid = $('grid');
+  if (!tabs.length || !grid) return;
+  tabs.forEach((tab) => {
+    tab.addEventListener('click', () => {
+      tabs.forEach((t) => t.classList.remove('active'));
+      tab.classList.add('active');
+      const view = tab.getAttribute('data-view') || 'twin';
+      grid.setAttribute('data-view', view);
+      setTimeout(() => {
+        renderRunwayRadar();
+        if (typeof renderCrosswindChart === 'function') renderCrosswindChart();
+        if (typeof renderTimeline === 'function') renderTimeline();
+      }, 60);
+    });
+  });
+}

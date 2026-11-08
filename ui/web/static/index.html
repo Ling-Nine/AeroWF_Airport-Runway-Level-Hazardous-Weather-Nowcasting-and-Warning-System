@@ -65,6 +65,29 @@
     </div>
   </header>
 
+  <!-- ② 航空数字孪生大屏多视图导览 -->
+  <nav id="view-tabs" class="view-tabs">
+    <button class="vtab active" data-view="twin">
+      <span class="vtab-icon">✈️</span>
+      <span class="vtab-label">空管态势数字孪生 (ATC Tactical Twin)</span>
+      <span class="vtab-badge">HERO</span>
+    </button>
+    <button class="vtab" data-view="forecast">
+      <span class="vtab-icon">📈</span>
+      <span class="vtab-label">四时效风场预报演化 (Multi-Horizon Forecast)</span>
+      <span class="vtab-sub">T+15m ~ T+120m</span>
+    </button>
+    <button class="vtab" data-view="attribution">
+      <span class="vtab-icon">🧭</span>
+      <span class="vtab-label">物理量归因与气象全要素 (Attribution & METAR)</span>
+      <span class="vtab-sub">物理归因</span>
+    </button>
+    <button class="vtab" data-view="all">
+      <span class="vtab-icon">🌐</span>
+      <span class="vtab-label">全屏综合总览 (All-in-One Dashboard)</span>
+    </button>
+  </nav>
+
     <main id="grid">
 
     <!-- 左列：ATC 空管智能决策 + 运行风险判定 -->
