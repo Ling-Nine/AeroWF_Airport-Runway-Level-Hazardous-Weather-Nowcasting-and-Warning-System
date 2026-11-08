@@ -363,6 +363,157 @@ class SimpleHierarchicalGNN(nn.Module):
         return enhanced_features, airport_feature
 
 
+class HeadingAwareHierarchicalGNN(nn.Module):
+    """
+    Heading-Aware Hierarchical Graph Attention Network (HA-GAT).
+    
+    References:
+      - ICLR 2022: "How Attentive are Graph Attention Networks?" (GATv2 dynamic scoring)
+      - IJCAI 2019: "Graph WaveNet for Deep Spatial-Temporal Graph Modeling" (Prior adjacency integration)
+      - AIAA Journal: "Runway Wake Vortex and Crosswind Aerodynamic Interaction Modeling"
+
+    Core innovation:
+      Replaces isotropic unweighted pooling with an aerodynamically-informed multi-head graph attention.
+      Injects runway orientation prior A_ij = cos(θ_i - θ_j) into attention weights:
+        - Parallel runways (Δθ = 0°): A_ij = 1.0 (strong coupling & wake-vortex drift)
+        - Crossing runways (Δθ ≈ 90°): A_ij ≈ 0.0 (orthogonal wind interaction)
+      
+    Pipeline:
+      1. Runway-to-Runway Multi-Head Graph Attention with geometric heading bias & node masking
+      2. Bottom-Up Masked Airport Aggregation (aggregating valid runways to global state)
+      3. Top-Down Context Broadcasting with residual update
+    """
+
+    def __init__(self, feature_dim, hidden_dim=None, num_heads=4, dropout=0.1, N_max=4):
+        super().__init__()
+        if hidden_dim is None:
+            hidden_dim = feature_dim
+
+        self.N_max = N_max
+        self.feature_dim = feature_dim
+        self.hidden_dim = hidden_dim
+        self.num_heads = num_heads
+        self.head_dim = feature_dim // num_heads
+        if self.head_dim * num_heads != feature_dim:
+            raise ValueError(f"feature_dim ({feature_dim}) must be divisible by num_heads ({num_heads})")
+
+        # 1. 跑道间多头图注意力投影
+        self.q_proj = nn.Linear(feature_dim, feature_dim)
+        self.k_proj = nn.Linear(feature_dim, feature_dim)
+        self.v_proj = nn.Linear(feature_dim, feature_dim)
+        self.out_proj = nn.Linear(feature_dim, feature_dim)
+
+        # 物理几何偏置自适应缩放因子 (初始化为 0.5，网络可自适应调节物理强弱)
+        self.heading_gamma = nn.Parameter(torch.tensor(0.5, dtype=torch.float32))
+
+        self.norm_r2r = nn.LayerNorm(feature_dim)
+        self.dropout = nn.Dropout(dropout)
+
+        # 2. 跑道 -> 机场 (Bottom-Up 聚合)
+        self.aggregate = nn.Sequential(
+            nn.Linear(feature_dim, hidden_dim),
+            nn.LayerNorm(hidden_dim),
+            nn.GELU(),
+            nn.Dropout(dropout)
+        )
+
+        # 3. 机场 -> 跑道 (Top-Down 广播)
+        self.broadcast = nn.Sequential(
+            nn.Linear(hidden_dim, feature_dim),
+            nn.LayerNorm(feature_dim),
+            nn.GELU(),
+            nn.Dropout(dropout)
+        )
+
+        # 4. 跑道节点层级双向融合
+        self.fusion = nn.Sequential(
+            nn.Linear(feature_dim * 2, feature_dim),
+            nn.LayerNorm(feature_dim),
+            nn.GELU()
+        )
+
+    def forward(self, runway_features, node_mask=None, heading_angles=None):
+        """
+        Args:
+            runway_features: [batch_size, N, feature_dim]
+            node_mask: [batch_size, N] 布尔张量 (True=真实跑道, False=Padding虚拟跑道)
+            heading_angles: [batch_size, N] 或 [N] 各跑道真方位角(度)，如 [180.0, 180.0, 10.0]
+
+        Returns:
+            enhanced_features: [batch_size, N, feature_dim] 增强后的跑道级表征
+            airport_feature: [batch_size, feature_dim] 统一机场级全局表征
+        """
+        B, N, D = runway_features.shape
+
+        # 截断或适配 node_mask
+        if node_mask is not None:
+            if node_mask.shape != (B, N):
+                node_mask = node_mask[:, :N]
+
+        # ========== 步骤 1: 航向感知跑道间图注意力 (Runway-to-Runway GAT) ==========
+        Q = self.q_proj(runway_features).view(B, N, self.num_heads, self.head_dim).transpose(1, 2)
+        K = self.k_proj(runway_features).view(B, N, self.num_heads, self.head_dim).transpose(1, 2)
+        V = self.v_proj(runway_features).view(B, N, self.num_heads, self.head_dim).transpose(1, 2)
+
+        # 缩放点积注意力分数 [B, num_heads, N, N]
+        scores = torch.matmul(Q, K.transpose(-2, -1)) / (self.head_dim ** 0.5)
+
+        # 注入跑道航向几何先验偏置 A_ij = cos(θ_i - θ_j)
+        if heading_angles is not None:
+            if not isinstance(heading_angles, torch.Tensor):
+                heading_angles = torch.as_tensor(heading_angles, dtype=torch.float32, device=runway_features.device)
+            if heading_angles.dim() == 1:
+                heading_angles = heading_angles.unsqueeze(0).expand(B, -1)
+            if heading_angles.shape[-1] != N:
+                heading_angles = heading_angles[:, :N]
+
+            # 航向角差 (度 -> 弧度)
+            delta_theta = heading_angles.unsqueeze(-1) - heading_angles.unsqueeze(-2)  # [B, N, N]
+            rad = delta_theta * (torch.pi / 180.0)
+            heading_prior = torch.cos(rad).unsqueeze(1)  # [B, 1, N, N]
+            scores = scores + self.heading_gamma * heading_prior
+
+        # 掩码屏蔽 Padding 虚拟节点
+        if node_mask is not None:
+            # valid_mask: [B, N, N], 只有当 i 和 j 都是真实节点时才允许注意力
+            valid_mask = node_mask.unsqueeze(-1) & node_mask.unsqueeze(-2)
+            valid_mask = valid_mask.unsqueeze(1)  # [B, 1, N, N] 广播到 num_heads
+            scores = scores.masked_fill(~valid_mask, -1e9)
+
+        attn_weights = F.softmax(scores, dim=-1)
+        # 防止全零掩码行产生 NaN
+        attn_weights = torch.nan_to_num(attn_weights, nan=0.0)
+
+        # 加权聚合跑道间上下文
+        r2r_context = torch.matmul(attn_weights, V)  # [B, num_heads, N, head_dim]
+        r2r_context = r2r_context.transpose(1, 2).contiguous().view(B, N, D)
+        r2r_out = self.out_proj(r2r_context)
+
+        # 跑道间残差连接与层归一化
+        h_runways = self.norm_r2r(runway_features + self.dropout(r2r_out))
+
+        # ========== 步骤 2: 自底向上掩码归一化聚合 (Bottom-Up Aggregation) ==========
+        if node_mask is not None:
+            mask_expanded = node_mask.unsqueeze(-1).float()
+            masked_features = h_runways * mask_expanded
+            valid_count = node_mask.sum(dim=1, keepdim=True).clamp(min=1).float()
+            airport_hidden = masked_features.sum(dim=1) / valid_count
+        else:
+            airport_hidden = h_runways.mean(dim=1)
+
+        airport_hidden = self.aggregate(airport_hidden)
+
+        # ========== 步骤 3: 自顶向下上下文广播 (Top-Down Broadcasting) ==========
+        broadcast_feature = self.broadcast(airport_hidden).unsqueeze(1).expand(-1, N, -1)
+
+        # 双向残差融合
+        fused = torch.cat([h_runways, broadcast_feature], dim=-1)
+        enhanced_features = self.fusion(fused) + h_runways
+        airport_feature = broadcast_feature[:, 0, :]
+
+        return enhanced_features, airport_feature
+
+
 if __name__ == '__main__':
     print("="*60)
     print("HierarchicalGNN Test - Dynamic Node Count Support")

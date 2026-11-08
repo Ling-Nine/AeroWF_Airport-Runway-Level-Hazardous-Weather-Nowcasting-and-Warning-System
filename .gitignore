@@ -8,3 +8,6 @@ __pycache__/
 
 # 编辑器/备份文件不入库
 *.bak
+
+_docx_work/
+model/airfm/weights/best_model.pth

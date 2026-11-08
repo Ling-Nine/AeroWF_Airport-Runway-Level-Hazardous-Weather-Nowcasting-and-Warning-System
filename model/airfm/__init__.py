@@ -1,9 +1,78 @@
-"""AeroWF 推理侧代码（从上游仓库裁剪）。
-
-这里只保留**推理闭包**：`UnifiedSeries2Vec` 及其 import 图。上游的
-`unified_trainer.py` / `soft_dtw_cuda.py` / `fft_filter.py` / `Attention.py` /
-`loss.py` 一律未搬入 —— 它们只被训练路径引用，且分别会拖入 numba / scipy /
-einops（本机 einops 未安装）。因此本包只需要 torch + numpy。
-
-上游：https://github.com/MKC-Lab/AeroWF （MIT）
 """
+AirFM Models Package
+
+Recommended usage:
+    from models.AirFM import UnifiedSeries2Vec
+    from models.AirFM import UnifiedTrainer
+
+Module structure:
+    - encoders/: Encoder modules
+        - transformer_encoder.py: Transformer Temporal Encoder
+        - frets_encoder.py: FreTS Spectral (Frequency-domain) Encoder
+        - positional_encoding.py: Position Encoding
+        - exogenous_encoder.py: Exogenous Variable Encoder
+    - fusion/: Fusion modules
+        - dual_stream_fusion.py: Dual-stream Fusion
+    - HierarchicalGNN.py: Hierarchical Aggregator
+    - masked.py: Masked Reconstruction utilities
+    - unified_model.py: Unified Model
+    - unified_trainer.py: Unified Trainer
+"""
+
+from .encoders import (
+    TransformerEncoder,
+    FreTSEncoder,
+    ExogenousEncoder,
+    PositionalEncoding,
+)
+
+from .fusion import (
+    DualStreamFusion,
+    AttentionFusion,
+    TimeXerCrossAttention,
+)
+
+from .HierarchicalGNN import (
+    HierarchicalGNN,
+    SimpleHierarchicalGNN,
+    HeadingAwareHierarchicalGNN,
+)
+
+from .masked import (
+    generate_hybrid_mask,
+    apply_mask,
+    masked_mse_loss,
+    ReconstructionDecoder
+)
+
+from .unified_model import UnifiedSeries2Vec, ForecastHead
+from .unified_trainer import UnifiedTrainer
+
+__all__ = [
+    # Encoders
+    'TransformerEncoder',
+    'FreTSEncoder',
+    'ExogenousEncoder',
+    'PositionalEncoding',
+    
+    # Fusion
+    'DualStreamFusion',
+    'AttentionFusion',
+    'TimeXerCrossAttention',
+    
+    # Hierarchical Aggregator
+    'HierarchicalGNN',
+    'SimpleHierarchicalGNN',
+    'HeadingAwareHierarchicalGNN',
+    
+    # Masked Reconstruction utilities
+    'generate_hybrid_mask',
+    'apply_mask',
+    'masked_mse_loss',
+    'ReconstructionDecoder',
+    
+    # Unified Model, Forecast Head and Trainer
+    'UnifiedSeries2Vec',
+    'ForecastHead',
+    'UnifiedTrainer',
+]

@@ -64,30 +64,61 @@ class ForecastHead(nn.Module):
     """
 
     def __init__(self, in_dim, hidden_dim, horizons, num_targets=2, dropout=0.1,
-                 num_streams=2, target_channels=(1, 2)):
+                 num_streams=2, target_channels=(1, 2),
+                 use_channel_coupling: bool = False,
+                 enforce_physics: bool = False,
+                 bounds_lo=None, bounds_hi=None):
         super().__init__()
         self.horizons = tuple(int(h) for h in horizons)
         self.num_targets = int(num_targets)
         self.num_streams = int(num_streams)
         self.target_channels = tuple(int(c) for c in target_channels)
+        self.use_channel_coupling = bool(use_channel_coupling)
+        self.enforce_physics = bool(enforce_physics)
         if len(self.target_channels) != self.num_targets:
             raise ValueError(
                 f"target_channels {self.target_channels} does not match "
                 f"num_targets {self.num_targets}"
             )
-        self.net = nn.Sequential(
-            nn.Linear(in_dim * self.num_streams, hidden_dim),
-            nn.GELU(),
-            nn.Dropout(dropout),
-            nn.Linear(hidden_dim, len(self.horizons) * self.num_targets),
-        )
+
+        if bounds_lo is not None and bounds_hi is not None:
+            self.register_buffer("bounds_lo", torch.as_tensor(bounds_lo, dtype=torch.float32))
+            self.register_buffer("bounds_hi", torch.as_tensor(bounds_hi, dtype=torch.float32))
+        else:
+            self.bounds_lo = None
+            self.bounds_hi = None
+
+        if self.use_channel_coupling and self.num_targets > 2:
+            self.net = nn.Sequential(
+                nn.Linear(in_dim * self.num_streams, hidden_dim),
+                nn.LayerNorm(hidden_dim),
+                nn.GELU(),
+                nn.Dropout(dropout),
+                nn.Linear(hidden_dim, hidden_dim),
+                nn.GELU(),
+                nn.Dropout(dropout),
+                nn.Linear(hidden_dim, len(self.horizons) * self.num_targets),
+            )
+        else:
+            self.net = nn.Sequential(
+                nn.Linear(in_dim * self.num_streams, hidden_dim),
+                nn.GELU(),
+                nn.Dropout(dropout),
+                nn.Linear(hidden_dim, len(self.horizons) * self.num_targets),
+            )
         # Zero the correction at initialisation: the model starts exactly at
         # persistence, so a forecast worse than persistence is not reachable.
         nn.init.zeros_(self.net[-1].weight)
         nn.init.zeros_(self.net[-1].bias)
 
     def forward(self, z_T, z_F=None, last_step=None):
-        z = z_T if (z_F is None or self.num_streams == 1) else torch.cat([z_T, z_F], dim=-1)
+        if self.num_streams == 2:
+            if z_F is None:
+                z = torch.cat([z_T, torch.zeros_like(z_T)], dim=-1)
+            else:
+                z = torch.cat([z_T, z_F], dim=-1)
+        else:
+            z = z_T
         batch, nodes = z.shape[0], z.shape[1]
         correction = self.net(z).view(batch, nodes, len(self.horizons), self.num_targets)
         if last_step is None:
@@ -101,7 +132,40 @@ class ForecastHead(nn.Module):
                 f"{max(self.target_channels)} was requested"
             )
         base = last_step[..., list(self.target_channels)]        # (B, N, num_targets)
-        return correction + base.unsqueeze(2)
+        out = correction + base.unsqueeze(2)
+
+        if self.enforce_physics:
+            out = self.project_physical_bounds(out)
+
+        return out
+
+    def project_physical_bounds(self, pred: torch.Tensor) -> torch.Tensor:
+        """Physical bounds projection in normalized/scaled [0, 1] space.
+        - Cloud base (channel 0): non-negative >= 0.0
+        - Relative humidity (channel 5): bounded in [0.0, 1.0]
+        - Dewpoint (channel 6) vs Temperature (channel 4):
+          When both are present in target_channels, enforce T_dew <= T (in physical space).
+        """
+        out = pred.clone()
+        if 0 in self.target_channels:
+            idx = self.target_channels.index(0)
+            out[..., idx] = torch.clamp(out[..., idx], min=0.0)
+        if 5 in self.target_channels:
+            idx = self.target_channels.index(5)
+            out[..., idx] = torch.clamp(out[..., idx], min=0.0, max=1.0)
+        if 4 in self.target_channels and 6 in self.target_channels:
+            idx_t = self.target_channels.index(4)
+            idx_td = self.target_channels.index(6)
+            if self.bounds_lo is not None and self.bounds_hi is not None:
+                lo_t, hi_t = self.bounds_lo[4], self.bounds_hi[4]
+                lo_td, hi_td = self.bounds_lo[6], self.bounds_hi[6]
+                t_phys = out[..., idx_t] * (hi_t - lo_t) + lo_t
+                td_phys = out[..., idx_td] * (hi_td - lo_td) + lo_td
+                td_phys_clamped = torch.minimum(td_phys, t_phys)
+                out[..., idx_td] = (td_phys_clamped - lo_td) / (hi_td - lo_td + 1e-8)
+            else:
+                out[..., idx_td] = torch.minimum(out[..., idx_td], out[..., idx_t])
+        return out
 
 
 class UnifiedSeries2Vec(nn.Module):
@@ -220,14 +284,37 @@ class UnifiedSeries2Vec(nn.Module):
                 seq_len=self.seq_len,
                 dropout=self.dropout
             )
+
+        # ========== TimeXer Cross-Attention 外生变量时序调制 (NeurIPS 2024) ==========
+        self.use_timexer = config.get('use_timexer', False)
+        if self.use_timexer and self.use_exogenous and getattr(self, 'exo_encoder', None) is not None:
+            from .fusion.timexer_cross_attention import TimeXerCrossAttention
+            exo_embed_dim = self.input_channels * 2
+            timexer_heads = config.get('timexer_num_heads', 4)
+            self.timexer_cross_attn = TimeXerCrossAttention(
+                d_model=self.rep_size,
+                exo_dim=exo_embed_dim,
+                num_heads=timexer_heads,
+                dropout=self.dropout,
+                init_gamma=config.get('timexer_init_gamma', 0.0),
+            )
+        else:
+            self.timexer_cross_attn = None
         
         # ========== 阶段2: 层次编码器 (可选，用于 Exp B) ==========
         use_simple_gnn = config.get('use_simple_gnn', True)
+        use_heading_gat = config.get('use_heading_gat', False)
         gnn_hidden = config.get('gnn_hidden', self.rep_size * 2)
         gnn_layers = config.get('gnn_layers', 2)
         
         if self.use_hierarchy:
-            if use_simple_gnn:
+            if use_heading_gat:
+                from .HierarchicalGNN import HeadingAwareHierarchicalGNN
+                self.hierarchical = HeadingAwareHierarchicalGNN(
+                    self.rep_size, hidden_dim=gnn_hidden, dropout=self.dropout,
+                    N_max=self.N_max, num_heads=config.get('gat_num_heads', 4)
+                )
+            elif use_simple_gnn:
                 self.hierarchical = SimpleHierarchicalGNN(
                     self.rep_size, hidden_dim=gnn_hidden, dropout=self.dropout,
                     N_max=self.N_max
@@ -333,14 +420,25 @@ class UnifiedSeries2Vec(nn.Module):
         self.forecast_horizons = tuple(config.get('forecast_horizons', ()) or ())
         if self.forecast_horizons:
             forecast_streams = 2 if (self.use_frequency and self.encoder_F is not None) else 1
+            f_channels = config.get('forecast_channels', (1, 2))
+            if f_channels == 'all_physical':
+                f_channels = (0, 1, 2, 3, 4, 5, 6)
+            elif f_channels == 'wind':
+                f_channels = (1, 2)
+            forecast_channels = tuple(int(c) for c in f_channels)
+            num_targets = config.get('forecast_targets', len(forecast_channels))
+            use_coupling = config.get('forecast_channel_coupling', False)
+
             self.forecast_head = ForecastHead(
                 in_dim=self.rep_size,
                 hidden_dim=config.get('forecast_hidden_dim', self.rep_size),
                 horizons=self.forecast_horizons,
-                num_targets=config.get('forecast_targets', 2),
+                num_targets=num_targets,
                 dropout=self.dropout,
                 num_streams=forecast_streams,
-                target_channels=config.get('forecast_channels', (1, 2)),
+                target_channels=forecast_channels,
+                use_channel_coupling=use_coupling,
+                enforce_physics=config.get('enforce_physics', False),
             )
         else:
             self.forecast_head = None
@@ -359,7 +457,7 @@ class UnifiedSeries2Vec(nn.Module):
     # ===================== 核心编码流程 =====================
     
     def encode(self, x, return_intermediate=False, exo_categorical=None, exo_continuous=None,
-               node_mask=None):
+               node_mask=None, heading_angles=None):
         """
         完整编码流程: 外生变量融合 → 双流编码器 → 层次编码器 → 表示
         
@@ -390,9 +488,13 @@ class UnifiedSeries2Vec(nn.Module):
         
         # 外生变量融合
         exo_embed = None
+        exo_tokens = None
         if self.use_exogenous and (exo_categorical is not None or exo_continuous is not None):
             exo_embed = self.exo_encoder(exo_categorical, exo_continuous)
             intermediate['exo_embed'] = exo_embed
+            if hasattr(self.exo_encoder, 'encode_tokens'):
+                exo_tokens = self.exo_encoder.encode_tokens(exo_categorical, exo_continuous)
+                intermediate['exo_tokens'] = exo_tokens
             
             if N > 1:
                 exo_embed_expanded = exo_embed.unsqueeze(1).expand(-1, N, -1, -1)
@@ -413,6 +515,8 @@ class UnifiedSeries2Vec(nn.Module):
         
         # 双流编码器
         h_T = self.encoder_T(x_input)
+        if self.timexer_cross_attn is not None and exo_tokens is not None:
+            h_T = self.timexer_cross_attn(h_T, exo_tokens, N=N)
         z_T = self.gap_T(h_T).squeeze(-1)
         
         # 频域编码器（可选，用于 Exp A）
@@ -445,11 +549,14 @@ class UnifiedSeries2Vec(nn.Module):
         if node_mask is not None:
             node_mask = node_mask[:, :N]
         
-        # 调用层次编码器（带掩码）
+        # 调用层次编码器（带掩码与航向先验）
         if self.use_hierarchy:
-            z_T_enhanced, global_T = self.hierarchical(z_T_nodes, node_mask=node_mask)
+            hier_kwargs = {"node_mask": node_mask}
+            if hasattr(self.hierarchical, "q_proj"):  # HeadingAwareHierarchicalGNN
+                hier_kwargs["heading_angles"] = heading_angles
+            z_T_enhanced, global_T = self.hierarchical(z_T_nodes, **hier_kwargs)
             if z_F_nodes is not None:
-                z_F_enhanced, global_F = self.hierarchical(z_F_nodes, node_mask=node_mask)
+                z_F_enhanced, global_F = self.hierarchical(z_F_nodes, **hier_kwargs)
             else:
                 z_F_enhanced, global_F = None, None
         else:
@@ -864,14 +971,15 @@ class UnifiedSeries2Vec(nn.Module):
     
     # ===================== 分类任务 =====================
     
-    def classify(self, x, exo_categorical=None, exo_continuous=None, node_mask=None):
+    def classify(self, x, exo_categorical=None, exo_continuous=None, node_mask=None, heading_angles=None):
         """分类任务"""
         rep_T, rep_F, intermediate = self.encode(
             x,
             return_intermediate=True,
             exo_categorical=exo_categorical,
             exo_continuous=exo_continuous,
-            node_mask=node_mask
+            node_mask=node_mask,
+            heading_angles=heading_angles
         )
         features = self.fusion(rep_T, rep_F)
         if self.exo_post is not None:
@@ -885,7 +993,7 @@ class UnifiedSeries2Vec(nn.Module):
         logits = self.classifier(features)
         return logits
 
-    def forecast_forward(self, x, exo_categorical=None, exo_continuous=None, node_mask=None):
+    def forecast_forward(self, x, exo_categorical=None, exo_continuous=None, node_mask=None, heading_angles=None):
         """跑道级多 horizon 风矢量预报。
 
         Returns:
@@ -902,6 +1010,7 @@ class UnifiedSeries2Vec(nn.Module):
             exo_categorical=exo_categorical,
             exo_continuous=exo_continuous,
             node_mask=node_mask,
+            heading_angles=heading_angles
         )
         # The head predicts a correction on top of persistence, and persistence is the
         # input window's last observation. `x` is (B, N, T, C) on the scaled channels --
@@ -915,6 +1024,42 @@ class UnifiedSeries2Vec(nn.Module):
             intermediate['z_F_after_hier'],
             last_step=last_step,
         )
+
+    def multitask_forward(self, x, exo_categorical=None, exo_continuous=None, node_mask=None, heading_angles=None):
+        """End-to-end multi-task joint forward pass: single shared backbone for simultaneous risk classification & physical forecasting."""
+        rep_T, rep_F, intermediate = self.encode(
+            x,
+            return_intermediate=True,
+            exo_categorical=exo_categorical,
+            exo_continuous=exo_continuous,
+            node_mask=node_mask,
+            heading_angles=heading_angles,
+        )
+
+        # 1. Classification Branch
+        features = self.fusion(rep_T, rep_F)
+        if self.use_exogenous and getattr(self, 'exo_post', None) is not None:
+            exo_embed = intermediate.get('exo_embed')
+            if exo_embed is not None:
+                features = torch.cat(
+                    [features, self.exo_post(exo_embed.mean(dim=-1))], dim=-1
+                )
+        logits = self.classifier(features)
+
+        # 2. Forecast Branch
+        pred_forecast = None
+        if self.forecast_head is not None:
+            if x.dim() == 4:
+                last_step = x[:, :, -1, :]
+            else:
+                last_step = x[:, :, -1].unsqueeze(1)
+            pred_forecast = self.forecast_head(
+                intermediate['z_T_after_hier'],
+                intermediate['z_F_after_hier'],
+                last_step=last_step,
+            )
+
+        return logits, pred_forecast
 
     def get_representation(self, x, return_separate=False, exo_categorical=None, exo_continuous=None,
                            node_mask=None):
@@ -972,6 +1117,7 @@ class UnifiedSeries2Vec(nn.Module):
         # 下游 unified_pretrain_forward / classify 都已接受并正确使用 node_mask，
         # 但此前只有 masked_recon 分支经 **kwargs 拿到；其余分支被静默丢弃。
         node_mask = kwargs.get('node_mask', None)
+        heading_angles = kwargs.get('heading_angles', None)
 
         if mode == 'unified_pretrain':
             sdtw = kwargs.get('sdtw', None)
@@ -999,16 +1145,25 @@ class UnifiedSeries2Vec(nn.Module):
                 exo_continuous=exo_continuous, **kwargs
             )
         elif mode == 'classify':
-            return self.classify(x, exo_categorical, exo_continuous, node_mask=node_mask)
+            return self.classify(x, exo_categorical, exo_continuous, node_mask=node_mask, heading_angles=heading_angles)
         elif mode == 'forecast':
             return self.forecast_forward(
                 x,
                 exo_categorical=exo_categorical,
                 exo_continuous=exo_continuous,
                 node_mask=node_mask,
+                heading_angles=heading_angles,
+            )
+        elif mode == 'multitask':
+            return self.multitask_forward(
+                x,
+                exo_categorical=exo_categorical,
+                exo_continuous=exo_continuous,
+                node_mask=node_mask,
+                heading_angles=heading_angles,
             )
         else:
-            return self.classify(x, exo_categorical, exo_continuous, node_mask=node_mask)
+            return self.classify(x, exo_categorical, exo_continuous, node_mask=node_mask, heading_angles=heading_angles)
     
     # ===================== 辅助方法 =====================
     

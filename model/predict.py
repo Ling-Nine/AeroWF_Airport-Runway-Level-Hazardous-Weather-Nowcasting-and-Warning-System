@@ -109,7 +109,10 @@ class TorchPredictor:
                  bounds: Optional[ChannelMinMax] = None,
                  thresholds: Optional[RiskThresholds] = None,
                  device: str = "auto", top_k: int = 6):
-        from .airfm.unified_model import UnifiedSeries2Vec
+        try:
+            from models.AirFM.unified_model import UnifiedSeries2Vec
+        except ImportError:
+            from .airfm.unified_model import UnifiedSeries2Vec
 
         self.thresholds = thresholds or RiskThresholds()
         self.top_k = int(top_k)
@@ -123,9 +126,14 @@ class TorchPredictor:
         self.risk_model.load_state_dict(self.risk_payload["model_state_dict"])
         self.risk_model.to(self.device).eval()
 
-        self.fc_model = UnifiedSeries2Vec(self._fc_cfg, num_classes=2)
-        self.fc_model.load_state_dict(self.fc_payload["model_state_dict"])
-        self.fc_model.to(self.device).eval()
+        if os.path.abspath(risk_checkpoint) == os.path.abspath(forecast_checkpoint):
+            self.fc_model = self.risk_model
+            self.is_multitask_unified = hasattr(self.risk_model, "multitask_forward")
+        else:
+            self.fc_model = UnifiedSeries2Vec(self._fc_cfg, num_classes=2)
+            self.fc_model.load_state_dict(self.fc_payload["model_state_dict"])
+            self.fc_model.to(self.device).eval()
+            self.is_multitask_unified = False
 
         self.horizons = tuple(int(h) for h in (self._fc_cfg.get("forecast_horizons") or ()))
         if not self.horizons:
@@ -135,10 +143,13 @@ class TorchPredictor:
 
         self.risk_checkpoint = risk_checkpoint
         self.forecast_checkpoint = forecast_checkpoint
-        self._num_parameters = (
-            sum(p.numel() for p in self.risk_model.parameters())
-            + sum(p.numel() for p in self.fc_model.parameters())
-        )
+        if self.fc_model is self.risk_model:
+            self._num_parameters = sum(p.numel() for p in self.risk_model.parameters())
+        else:
+            self._num_parameters = (
+                sum(p.numel() for p in self.risk_model.parameters())
+                + sum(p.numel() for p in self.fc_model.parameters())
+            )
 
     @staticmethod
     def _pick_device(name: str) -> torch.device:
@@ -179,11 +190,16 @@ class TorchPredictor:
             sub = [windows[i] for i in ok]
             x, node_mask, exo_cat, exo_cont = self._tensors(sub)
             with torch.no_grad():
-                logits = self.risk_model(x, mode="classify", exo_categorical=exo_cat,
-                                         exo_continuous=exo_cont, node_mask=node_mask)
+                if getattr(self, "is_multitask_unified", False):
+                    logits, raw = self.risk_model.multitask_forward(
+                        x, exo_categorical=exo_cat, exo_continuous=exo_cont, node_mask=node_mask
+                    )
+                else:
+                    logits = self.risk_model(x, mode="classify", exo_categorical=exo_cat,
+                                             exo_continuous=exo_cont, node_mask=node_mask)
+                    raw = self.fc_model(x, mode="forecast", exo_categorical=exo_cat,
+                                        exo_continuous=exo_cont, node_mask=node_mask)
                 probs_ok = torch.softmax(logits, dim=-1).cpu().numpy()
-                raw = self.fc_model(x, mode="forecast", exo_categorical=exo_cat,
-                                    exo_continuous=exo_cont, node_mask=node_mask)
                 # 预报输出在缩放空间，报 m/s 必须逐通道反算
                 fc_ok = self._to_ms(raw.cpu().numpy())
             probs[ok] = probs_ok
@@ -224,8 +240,15 @@ class TorchPredictor:
             raise RuntimeError("缺少 bounds（归一化参数），无法把预报反算成 m/s")
         b, n, h, t = forecast_scaled.shape
         flat = forecast_scaled.reshape(-1, t).astype(np.float32)
-        phys = self.bounds.inverse_subset(flat, WIND_CHANNELS)
-        return phys.reshape(b, n, h, t)
+        target_channels = getattr(self.fc_model.forecast_head, "target_channels", WIND_CHANNELS)
+        phys = self.bounds.inverse_subset(flat, target_channels)
+        phys = phys.reshape(b, n, h, t)
+        if t == 2 and target_channels == WIND_CHANNELS:
+            return phys
+        # If multi-target forecast (e.g. all physical channels), extract wind channels (1, 2)
+        idx_u = target_channels.index(1) if 1 in target_channels else 0
+        idx_v = target_channels.index(2) if 2 in target_channels else (1 if t > 1 else 0)
+        return phys[..., [idx_u, idx_v]]
 
     def _horizon_risk(self, w: Window, state, horizon_steps: int,
                       exo_carried: bool) -> HorizonRisk:

@@ -123,6 +123,44 @@ class ExogenousEncoder(nn.Module):
             return exo_input
         else:
             return None
+
+    def encode_tokens(self, exo_categorical=None, exo_continuous=None):
+        """
+        Encode exogenous variables as discrete tokens for TimeXer Cross-Attention.
+
+        Returns:
+            tokens: (B, num_vars, embed_dim) or None
+        """
+        embeddings = []
+        batch_size = None
+
+        if exo_categorical is not None:
+            for name, emb_layer in self.cat_embeddings.items():
+                if name in exo_categorical:
+                    ids = exo_categorical[name]
+                    if batch_size is None:
+                        batch_size = ids.shape[0]
+                    emb = emb_layer(ids)
+                    embeddings.append(emb)
+
+        if exo_continuous is not None and self.num_continuous > 0:
+            cont_names = self.exo_config.get('continuous', [])
+            cont_values = []
+            for name in cont_names:
+                if name in exo_continuous:
+                    val = exo_continuous[name].unsqueeze(-1)
+                    if batch_size is None:
+                        batch_size = val.shape[0]
+                    cont_values.append(val)
+
+            if cont_values:
+                cont_tensor = torch.cat(cont_values, dim=-1)
+                cont_emb = self.cont_proj(cont_tensor)
+                embeddings.append(cont_emb)
+
+        if embeddings:
+            return torch.stack(embeddings, dim=1)
+        return None
     
     def get_info(self):
         """Get exogenous encoder configuration info."""
