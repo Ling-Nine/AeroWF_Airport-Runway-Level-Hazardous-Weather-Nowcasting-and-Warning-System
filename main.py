@@ -1,31 +1,150 @@
-"""AIC · 跑道级危险天气临近预警终端 —— 启动入口。
-
-    python main.py                        # 默认 data/finetune, test split, 自动选设备
-    python main.py --port 9000 --warm     # 启动时预热全部机场
-    python main.py --meta-only            # 只打印数据/模型元信息后退出（自检）
-
-等价于 `python -m web`；本文件只是让"打开就能跑"少一步记忆。
-
-解释器（本机两个都能跑，已实测）：
-
-| 解释器 | torch | CUDA |
-|---|---|---|
-| `python` / `py -3.8`（3.8.10） | 2.1.0+cu118 | **有** |
-| `py`（不带版本号，3.13.4） | 2.9.0+cpu | 无 |
-
-两条路径**结论一致**（CPU 与 CUDA 的 P(不利) 只差 1e-4、判定无翻转），差别只在时延：
-本机实测在线 p50 —— 3.8/CUDA **11.3 ms**、3.13/CPU **39.6 ms**。
-界面上的时延由**本进程自己测**，所以永远反映真实运行配置，不会拿另一套配置的数字顶替。
 """
+AeroWF: Geometric-Aware Spectral-Temporal Dual-Stream Learning for Airport Weather Forecasting
 
-from __future__ import annotations
+Main training entry point supporting:
+  - Unified pre-training (masked reconstruction + contrastive learning)
+  - Single-airport training
+  - Multi-airport training with variable runway cardinality
+
+Usage:
+  python main.py --task_type unified_pretrain --lambda_recon 1.0 --lambda_contrast 0.5
+  python main.py --task_type masked_recon
+  python main.py --use_multi_airport --N_max 4
+"""
 
 import os
 import sys
+import numpy as np
+import torch
+from torch.utils.data import DataLoader, Subset
+from utils import args
+from models.unified_runner import unified_train
+from Dataset.multi_airport_dataset import create_multi_airport_loaders
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from web.__main__ import main  # noqa: E402
+def load_single_airport_data(config):
+    """
+    Load single-airport data from .npy files.
+    
+    Expected directory structure:
+      data_dir/
+        {problem}/
+          {problem}_train.npy (train_data, train_label)
+          {problem}_val.npy   (val_data, val_label)
+          {problem}_test.npy  (test_data, test_label)
+    """
+    problem = config['problem']
+    data_dir = config['data_dir']
+    
+    def load_split(split_name):
+        filepath = os.path.join(data_dir, problem, f'{problem}_{split_name}.npy')
+        if os.path.exists(filepath):
+            data = np.load(filepath, allow_pickle=True)
+            if isinstance(data, dict):
+                X = data.get('data', data.get('train_data'))
+                y = data.get('label', data.get('train_label'))
+            else:
+                X, y = data[0], data[1]
+            return X, y
+        return None, None
+    
+    train_X, train_y = load_split('train')
+    val_X, val_y = load_split('val')
+    test_X, test_y = load_split('test')
+    
+    if train_X is None:
+        raise FileNotFoundError(f"Training data not found: {os.path.join(data_dir, problem, f'{problem}_train.npy')}")
+    
+    class SimpleDataset(torch.utils.data.Dataset):
+        def __init__(self, X, y):
+            self.X = torch.from_numpy(X).float() if X is not None else None
+            self.y = torch.from_numpy(y).long() if y is not None else None
+        
+        def __len__(self):
+            return len(self.y) if self.y is not None else 0
+        
+        def __getitem__(self, idx):
+            if self.X is not None:
+                return self.X[idx], self.y[idx]
+            return self.y[idx]
+    
+    train_dataset = SimpleDataset(train_X, train_y)
+    val_dataset = SimpleDataset(val_X, val_y) if val_X is not None else None
+    test_dataset = SimpleDataset(test_X, test_y) if test_X is not None else None
+    
+    train_loader = DataLoader(train_dataset, batch_size=config.get('batch_size', 32), shuffle=True)
+    val_loader = DataLoader(val_dataset, batch_size=config.get('batch_size', 32), shuffle=False) if val_dataset else None
+    test_loader = DataLoader(test_dataset, batch_size=config.get('batch_size', 32), shuffle=False) if test_dataset else None
+    
+    return train_loader, val_loader, test_loader
 
-if __name__ == "__main__":
-    raise SystemExit(main())
+
+def main():
+    config = args.Initialization(args)
+    use_multi_airport = config.get('use_multi_airport', False)
+    
+    if use_multi_airport:
+        print(f"\n{'='*70}")
+        print("Mode: Multi-Airport Joint Training")
+        print(f"{'='*70}\n")
+        
+        train_loader, val_loader, test_loader = create_multi_airport_loaders(
+            data_dir=config.get('data_dir', 'Dataset/processed'),
+            batch_size=config.get('batch_size', 8),
+            N_max=config.get('N_max', 4),
+            mix_ratio=config.get('mix_ratio', 'uniform'),
+            num_workers=config.get('num_workers', 0)
+        )
+        
+        Data = (train_loader, val_loader, test_loader)
+        best_aggr_metrics_test, all_metrics = unified_train(config, Data)
+        
+    else:
+        problems = [
+            p for p in os.listdir(config['data_dir']) 
+            if os.path.isdir(os.path.join(config['data_dir'], p)) 
+            and not p.startswith('__')
+            and not p.startswith('.')
+            and p not in ['__pycache__', '.DS_Store']
+        ]
+        
+        if not problems:
+            print(f"No valid datasets found in: {config['data_dir']}")
+            return
+        
+        for problem in problems:
+            config['problem'] = problem
+            print(f"\n{'='*70}")
+            print(f"Processing: {problem}")
+            print(f"{'='*70}\n")
+            
+            train_loader, val_loader, test_loader = load_single_airport_data(config)
+            Data = (train_loader, val_loader, test_loader)
+            best_aggr_metrics_test, all_metrics = unified_train(config, Data)
+            
+            print_str = '\nBest Model Test Summary: '
+            for k, v in best_aggr_metrics_test.items():
+                if isinstance(v, float):
+                    print_str += '{}: {:.4f} | '.format(k, v)
+                else:
+                    print_str += '{}: {} | '.format(k, v)
+            print(print_str)
+            
+            output_dir = config.get('output_dir', 'output')
+            os.makedirs(output_dir, exist_ok=True)
+            output_file = os.path.join(output_dir, problem + '_output.txt')
+            with open(output_file, 'w') as file:
+                file.write(f"Problem: {problem}\n")
+                file.write(f"Training Mode: {config.get('Training_mode', 'Unified')}\n")
+                file.write("-" * 50 + "\n")
+                for k, v in all_metrics.items():
+                    if isinstance(v, float):
+                        file.write(f'{k}: {v:.6f}\n')
+                    else:
+                        file.write(f'{k}: {v}\n')
+            
+            print(f"Results saved to: {output_file}")
+
+
+if __name__ == '__main__':
+    main()

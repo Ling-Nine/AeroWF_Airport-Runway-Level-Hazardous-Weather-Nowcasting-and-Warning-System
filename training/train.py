@@ -60,7 +60,7 @@ def parse_args(argv=None) -> argparse.Namespace:
         description="AeroWF training pipeline",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
-    parser.add_argument("--data-dir", required=True,
+    parser.add_argument("--data-dir", default="data/finetune",
                         help="directory holding the published *_train.npy files")
     parser.add_argument("--airports", default="ZBAA,ZBAD,ZSPD,ZSSS",
                         help="comma-separated airport codes; 'all' for every file found")

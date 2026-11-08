@@ -41,8 +41,8 @@ def main(argv=None):
 
     # 数据集默认路径候选
     data_candidates = [
-        os.path.join(ROOT_DIR, "UI部分代码", "AIC_AEROWF", "data", "finetune"),
         os.path.join(ROOT_DIR, "data", "finetune"),
+        os.path.join(ROOT_DIR, "UI部分代码", "AIC_AEROWF", "data", "finetune"),
         os.path.join(ROOT_DIR, "subset", "finetune"),
     ]
     data_default = next((d for d in data_candidates if os.path.isdir(d)), None)

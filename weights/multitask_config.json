@@ -1,0 +1,93 @@
+{
+  "emb_size": 128,
+  "rep_size": 256,
+  "num_heads": 8,
+  "dim_ff": 256,
+  "dropout": 0.2,
+  "encoder_num_heads": 4,
+  "encoder_num_layers": 3,
+  "encoder_dim_ff": 512,
+  "frets_num_layers": 2,
+  "use_simple_gnn": true,
+  "gnn_hidden": 128,
+  "gnn_layers": 2,
+  "fusion_type": "residual_add",
+  "use_masked_recon": true,
+  "mask_ratio": 0.4,
+  "random_mask_strategy": "block",
+  "causal_mask_strategy": "random_future",
+  "causal_prob": 0.5,
+  "lambda_recon": 1.0,
+  "lambda_contrast": 1.0,
+  "lr": 0.0003,
+  "weight_decay": 0.0001,
+  "optimizer": "AdamW",
+  "min_lr": 1e-06,
+  "warmup_epochs": 5,
+  "epochs": 3,
+  "patience": 10,
+  "min_delta": 0.0001,
+  "grad_clip": 3.0,
+  "task_type": "multitask",
+  "training_mode": "multitask",
+  "Model_Type": [
+    "AirFM"
+  ],
+  "Data_shape": [
+    1,
+    4,
+    96,
+    11
+  ],
+  "num_nodes": 4,
+  "N_max": 4,
+  "num_labels": 2,
+  "num_classes": 2,
+  "exo_config": {
+    "categorical": {
+      "has_gust": {
+        "vocab_size": 2
+      },
+      "is_cavok": {
+        "vocab_size": 2
+      }
+    },
+    "continuous": [
+      "visibility",
+      "cloud_height"
+    ]
+  },
+  "save_dir": "Results/full_multitask_run\\checkpoints",
+  "output_dir": "Results/full_multitask_run",
+  "device": "cuda",
+  "seed": 1234,
+  "batch_size": 64,
+  "num_workers": 0,
+  "airports": [
+    "ZBAA",
+    "ZBAD",
+    "ZSPD",
+    "ZSSS"
+  ],
+  "step_seconds": 900,
+  "save_every": 10,
+  "forecast_horizons": [
+    1,
+    4,
+    8
+  ],
+  "forecast_channels": [
+    1,
+    2
+  ],
+  "forecast_targets": 2,
+  "forecast_channel_coupling": false,
+  "enforce_physics": false,
+  "lambda_forecast": 1.0,
+  "select_metric": "val_loss",
+  "use_heading_gat": true,
+  "use_timexer": true,
+  "focal_alpha": 0.25,
+  "focal_gamma": 2.0,
+  "lambda_csi": 1.0
+}

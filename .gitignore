@@ -1,13 +1,22 @@
-/.claude
-/.idea
-/.vscode
-/data
-# Python 瀛楄妭鐮侊紙鍚﹀垯浼氳椤烘墜鎻愪氦杩涙潵锛?
+# Datasets & Large files (HuggingFace cache, subset, raw npy)
+/data/
+/datasets--1yunyi--AeroWF/
+/subset/
+/Results/
+/UI閮ㄥ垎浠ｇ爜/
+/_docx_work/
+
+# Python byte-code
 __pycache__/
 *.py[cod]
+*.class
 
-# 编辑器/备份文件不入库
+# IDE & Editor caches
+/.idea/
+/.vscode/
+/.claude/
 *.bak
+*.swp
 
-_docx_work/
-model/airfm/weights/best_model.pth
+# Baseline backup weights (only keep production weights)
+weights/*baseline*.pth

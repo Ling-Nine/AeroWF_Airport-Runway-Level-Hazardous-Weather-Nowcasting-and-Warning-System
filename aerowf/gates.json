@@ -1,0 +1,129 @@
+{
+  "gate3_i_decodable": {
+    "ratio": 0.5,
+    "encoder_time_steps": 87,
+    "input_steps": 96,
+    "n_train": 4180,
+    "n_test": 3840,
+    "offsets": [
+      {
+        "offset": 0,
+        "readout_mse_masked": 0.056699889411293496,
+        "readout_mse_unmasked": 0.05776554137270147,
+        "forward_fill_mse_masked": 0.004509010601533226,
+        "constant_mse_masked": 0.34112752608054575
+      },
+      {
+        "offset": 1,
+        "readout_mse_masked": 0.05763947234372604,
+        "readout_mse_unmasked": 0.05930144106050529,
+        "forward_fill_mse_masked": 0.004565289000289673,
+        "constant_mse_masked": 0.3411693404723046
+      },
+      {
+        "offset": 2,
+        "readout_mse_masked": 0.05861761849694171,
+        "readout_mse_unmasked": 0.059667894777957135,
+        "forward_fill_mse_masked": 0.0046075683193813905,
+        "constant_mse_masked": 0.34120824167829245
+      },
+      {
+        "offset": 3,
+        "readout_mse_masked": 0.058446439817404675,
+        "readout_mse_unmasked": 0.06001667462832288,
+        "forward_fill_mse_masked": 0.004639774603334711,
+        "constant_mse_masked": 0.3412283594999719
+      },
+      {
+        "offset": 4,
+        "readout_mse_masked": 0.058958609103945764,
+        "readout_mse_unmasked": 0.060154031421961206,
+        "forward_fill_mse_masked": 0.004654836723668613,
+        "constant_mse_masked": 0.341256162965926
+      },
+      {
+        "offset": 5,
+        "readout_mse_masked": 0.059588739605893504,
+        "readout_mse_unmasked": 0.06148969205322604,
+        "forward_fill_mse_masked": 0.004668428366678842,
+        "constant_mse_masked": 0.34126761502130215
+      },
+      {
+        "offset": 6,
+        "readout_mse_masked": 0.06042877687427251,
+        "readout_mse_unmasked": 0.061540911306178704,
+        "forward_fill_mse_masked": 0.00467120178440149,
+        "constant_mse_masked": 0.34128735234859114
+      },
+      {
+        "offset": 7,
+        "readout_mse_masked": 0.06024642260945019,
+        "readout_mse_unmasked": 0.06254314808582156,
+        "forward_fill_mse_masked": 0.004675772214439515,
+        "constant_mse_masked": 0.3413076061089631
+      },
+      {
+        "offset": 8,
+        "readout_mse_masked": 0.06186452347128867,
+        "readout_mse_unmasked": 0.06283274121091788,
+        "forward_fill_mse_masked": 0.004673912562584994,
+        "constant_mse_masked": 0.34133616645029996
+      },
+      {
+        "offset": 9,
+        "readout_mse_masked": 0.06394129529580832,
+        "readout_mse_unmasked": 0.06362786604677094,
+        "forward_fill_mse_masked": 0.0046798271211570845,
+        "constant_mse_masked": 0.3413515733117474
+      }
+    ],
+    "best_offset": 9,
+    "readout_mse_masked": 0.06394129529580832,
+    "readout_mse_unmasked": 0.06362786604677094,
+    "forward_fill_mse_masked": 0.0046798271211570845,
+    "constant_mse_masked": 0.3413515733117474,
+    "beats_forward_fill": false,
+    "beats_constant": true,
+    "verdict": "fix unlikely: even at its best working alignment the readout cannot beat forward-fill (or the constant control), so a sequence-aware decoder has no extra information to read"
+  },
+  "gate4_c_metar": {
+    "pooled_rep_only": 0.9614130434782608,
+    "metar_only": 0.9993478260869565,
+    "pooled_rep_plus_metar": 0.9741304347826086,
+    "n_fit": 192,
+    "n_eval": 192,
+    "gain_from_adding_metar": 0.012717391304347792,
+    "verdict": "METAR adds little on top of the pooled representation"
+  },
+  "gate1_f_structure": {
+    "corr_pred_with_last_observed_wind": 0.47765037730833687,
+    "mean_abs_change_when_window_shifted": 0.01165533997118473,
+    "prediction_spread_about_its_mean": 0.02973606251180172,
+    "shift_change_over_spread": 0.3919597615373229,
+    "verdict": "head reacts to the window -- time axis not fully blind"
+  },
+  "gate2_f_decodable": {
+    "n_train": 4170,
+    "n_test": 3840,
+    "persistence_mae": 1.1977826356887817,
+    "readout_mae": 3.2601351737976074,
+    "skill": -1.72180867935431,
+    "readouts": {
+      "h_T_last_only": {
+        "mae": 3.2601351737976074,
+        "skill": -1.72180867935431
+      },
+      "last_observation_only": {
+        "mae": 1.3283027410507202,
+        "skill": -0.10896810612626995
+      },
+      "h_T_last_plus_last_observation": {
+        "mae": 2.787397623062134,
+        "skill": -1.3271314343768625
+      }
+    },
+    "best_feature_set": "last_observation_only",
+    "control_ok": true,
+    "verdict": "no readout beats persistence even with the last observation supplied -- the fix can at best tie it, so the forecast ceiling here is the encoder's, not the head's"
+  }
+}
