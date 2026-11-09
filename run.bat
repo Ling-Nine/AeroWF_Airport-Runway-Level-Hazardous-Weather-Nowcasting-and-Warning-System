@@ -1,1 +1,0 @@
-py -3.8 aerowf/run_overnight.py --pre-dir "datasets--1yunyi--AeroWF/snapshots/24b4dcb1a55dc82b866a1ff13e103f47d9714115/processed_2020" --task-dir "datasets--1yunyi--AeroWF/snapshots/24b4dcb1a55dc82b866a1ff13e103f47d9714115/processed" --device cuda

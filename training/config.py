@@ -68,7 +68,7 @@ TRAINER_DEFAULTS: dict = {
 #: which lives in the forecast head added on top of them).
 #: ``pretrain`` is accepted as an alias but the model redirects it to
 #: ``unified_pretrain``, so it is not listed separately.
-TASK_TYPES = ("unified_pretrain", "masked_recon", "supervised", "forecast")
+TASK_TYPES = ("unified_pretrain", "masked_recon", "supervised", "forecast", "multitask")
 
 #: Binary target size, matching ``aerowf.data.labels``.
 NUM_CLASSES_BINARY = 2
