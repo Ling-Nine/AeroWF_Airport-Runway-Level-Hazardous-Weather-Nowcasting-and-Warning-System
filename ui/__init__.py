@@ -6,3 +6,11 @@ and provides real-time SSE streaming, runway risk analysis, and dashboard servin
 """
 
 from __future__ import annotations
+
+import os
+import sys
+
+_UI_DIR = os.path.dirname(os.path.abspath(__file__))
+if _UI_DIR not in sys.path:
+    sys.path.insert(0, _UI_DIR)
+

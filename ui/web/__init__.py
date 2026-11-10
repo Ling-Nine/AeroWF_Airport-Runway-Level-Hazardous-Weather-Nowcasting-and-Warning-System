@@ -12,6 +12,15 @@
     python -m web --data-dir data/finetune --split test
 """
 
+from __future__ import annotations
+
+import os
+import sys
+
+_UI_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _UI_DIR not in sys.path:
+    sys.path.insert(0, _UI_DIR)
+
 from .state import DashboardState, FrameRef
 
 __all__ = ["DashboardState", "FrameRef"]

@@ -195,7 +195,7 @@ def print_confusion_matrix(ConfMat, label_strings=None, title='Confusion matrix'
     print_mat = []
     for i, row in enumerate(ConfMat):
         print_mat.append([label_strings[i]] + list(row))
-    print(tabulate(print_mat, headers=['True\Pred'] + label_strings, tablefmt='orgtbl'))
+    print(tabulate(print_mat, headers=[r'True\Pred'] + label_strings, tablefmt='orgtbl'))
 
 
 
