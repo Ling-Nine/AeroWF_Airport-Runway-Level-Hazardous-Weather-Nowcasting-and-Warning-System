@@ -260,3 +260,15 @@
   3. [`figure3_cross_airport_generalization_radar.png`](file:///d:/AeroWF/docs/figures/figure3_cross_airport_generalization_radar.png): 四大枢纽机场（首都 ZBAA、大兴 ZBAD、浦东 ZSPD、虹桥 ZSSS）在跨跑道拓扑与适航评分上的五维雷达评估图；
   4. [`figure4_pareto_latency_parameters.png`](file:///d:/AeroWF/docs/figures/figure4_pareto_latency_parameters.png): 参数量 - 推理时延 - CSI 指数的 Pareto 前沿优化分布图（展示 11.6ms 极致推理与参数减半）。
 
+### 17. 实验原始 JSON 直驱的专业学术级 SVG 矢量图谱与 Figma 云端矢量画板
+* **原始数据直驱（零二次加工与总结偏差）**：
+  * 严格由解析脚本直连底层真实测评 JSON：[`Results/full_multitask_run/metrics.json`](file:///d:/AeroWF/Results/full_multitask_run/metrics.json)、[`Results/overnight/supervised/metrics.json`](file:///d:/AeroWF/Results/overnight/supervised/metrics.json)、[`Results/overnight/supervised/breakdown.json`](file:///d:/AeroWF/Results/overnight/supervised/breakdown.json)、[`Results/forecast_resid/baselines.json`](file:///d:/AeroWF/Results/forecast_resid/baselines.json) 及 [`weights/benchmark_acceleration.json`](file:///d:/AeroWF/weights/benchmark_acceleration.json)。
+* **原生 SVG 矢量输出（无损缩放，支持 PPT 与论文文档直接插入）**：
+  1. [`benchmark_classification_breakthrough.svg`](file:///d:/AeroWF/docs/figures/benchmark_classification_breakthrough.svg)：CSI、Recall、F1-Score、Macro-F1、Precision 全原始浮点精度对比图（标注 16,232 测试集与 10.5 万跑道序列）；
+  2. [`benchmark_multi_horizon_wind_forecast.svg`](file:///d:/AeroWF/docs/figures/benchmark_multi_horizon_wind_forecast.svg)：T+1、T+4、T+8 各时效 MAE 误差与 0.00% 热力学零超饱和违背验证对比图；
+  3. [`benchmark_cross_airport_evaluation.svg`](file:///d:/AeroWF/docs/figures/benchmark_cross_airport_evaluation.svg)：首都、大兴、浦东、虹桥四大枢纽独立测试集准确率、AUC-ROC 及致灾发生率分布图；
+  4. [`benchmark_pareto_latency_efficiency.svg`](file:///d:/AeroWF/docs/figures/benchmark_pareto_latency_efficiency.svg)：参数量 (8.64M vs 5.06M) - 训练耗时 (4349.5s vs 714.9s) - 时延 (31.3ms vs 11.6ms) - 吞吐 (783 FPS) 的 Pareto 前沿图。
+* **Figma 官方云端矢量画板联动**：
+  * 云端画板链接：[AeroWF_Academic_Figures (Figma Design)](https://www.figma.com/design/VhHmJ2Sdz6NFgsDuV1o4Rn)
+  * 全部 4 幅图均作为原生可编辑矢量节点树（Vector Node Trees）成功导入画板，支持在 Figma 中直接自由解组、调整配色、导出 PDF/SVG。
+
