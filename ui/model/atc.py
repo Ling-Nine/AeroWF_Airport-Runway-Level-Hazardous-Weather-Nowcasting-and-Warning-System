@@ -65,6 +65,53 @@ class RunwayEndEvaluation:
         return asdict(self)
 
 
+AIRPORT_NOMINAL_CAPACITY: Dict[str, int] = {
+    "ZBAA": 85,    # 首都机场标称每小时设计容量 (3条跑道)
+    "ZBAD": 110,   # 大兴机场标称每小时设计容量 (4条跑道)
+    "ZSPD": 105,   # 浦东机场标称每小时设计容量 (4条跑道)
+    "ZSSS": 60,    # 虹桥机场标称每小时设计容量 (2条跑道)
+}
+
+PAIRED_ALTERNATES: Dict[str, Tuple[str, str, float]] = {
+    "ZBAA": ("ZBAD", "北京大兴国际机场", 67.0),
+    "ZBAD": ("ZBAA", "北京首都国际机场", 67.0),
+    "ZSPD": ("ZSSS", "上海虹桥国际机场", 45.0),
+    "ZSSS": ("ZSPD", "上海浦东国际机场", 45.0),
+}
+
+
+@dataclass
+class RunwayCapacityEstimate:
+    """跑道实时综合通行能力评估 (Runway Acceptance Rate, RAR)。"""
+
+    nominal_hourly: int                              # 机场标称设计通行容量 (架次/小时)
+    effective_hourly: int                            # 当前气象受限下的实时通行容量 (架次/小时)
+    capacity_ratio: float                            # 容量保留比例 (0.0~1.0)
+    status_zh: str                                   # "容量充裕" | "中度缩减" | "严重受限" | "容量归零"
+    usable_runways: List[str] = field(default_factory=list) # 当前具备安全起降条件的跑道
+    note: str = ""
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class AlternateDiversionAdvisory:
+    """协同机场智能备降与空中盘旋决策推演 (Holding vs Diversion Advisory)。"""
+
+    suggested_action: str                            # "NORMAL" | "HOLDING" | "DIVERT_NOW"
+    action_zh: str                                   # "常态放行" | "建议空中盘旋等待" | "立即组织协同备降"
+    primary_alternate: str                           # 推荐首选协同备降场 (如 "ZBAD")
+    alternate_name_zh: str                           # 备降场中文名
+    alternate_distance_km: float                     # 航线直线距离 (km)
+    holding_window_min: int                          # 建议等待时间窗口 (分钟, 0表示不建议等待)
+    clearing_trend_zh: str                           # 预报风况转好/恶化趋势推演
+    reasoning: str                                   # 决策理由与签派依据
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
 @dataclass
 class AtcHorizonDecision:
     """某一预报时效 (如 T+0 当前, T+1 15m, T+4 60m, T+8 120m) 的全机场决策态势。"""
@@ -81,6 +128,7 @@ class AtcHorizonDecision:
     best_departure: Optional[RunwayEndEvaluation] = None      # 最佳离港跑道
     
     all_evaluations: List[RunwayEndEvaluation] = field(default_factory=list)
+    capacity: Optional[RunwayCapacityEstimate] = None
     crosswind_limit_ms: float = DEFAULT_CROSSWIND_RESTRICTED_MS
     crosswind_danger_ms: float = DEFAULT_CROSSWIND_DANGER_MS
     
@@ -95,6 +143,7 @@ class AtcHorizonDecision:
             "best_arrival": self.best_arrival.to_dict() if self.best_arrival else None,
             "best_departure": self.best_departure.to_dict() if self.best_departure else None,
             "all_evaluations": [e.to_dict() for e in self.all_evaluations],
+            "capacity": self.capacity.to_dict() if self.capacity else None,
             "crosswind_limit_ms": self.crosswind_limit_ms,
             "crosswind_danger_ms": self.crosswind_danger_ms,
         }
@@ -109,6 +158,7 @@ class AtcDecisionMatrix:
     horizons: Dict[int, AtcHorizonDecision] = field(default_factory=dict)
     runway_switch_warning: Optional[str] = None       # 是否预警未来跑道大换向
     recommended_flow: str = ""                       # 推荐主运行方向 (如 "南向运行 (South Flow)")
+    diversion_advisory: Optional[AlternateDiversionAdvisory] = None # 协同备降与盘旋决策推演
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -117,6 +167,7 @@ class AtcDecisionMatrix:
             "horizons": {str(k): v.to_dict() for k, v in self.horizons.items()},
             "runway_switch_warning": self.runway_switch_warning,
             "recommended_flow": self.recommended_flow,
+            "diversion_advisory": self.diversion_advisory.to_dict() if self.diversion_advisory else None,
         }
 
 
@@ -216,6 +267,118 @@ def evaluate_runway_end(
         suitability_score=round(score, 1),
         reason=reason,
     )
+
+
+
+def estimate_runway_capacity(airport: str, evaluations: List[RunwayEndEvaluation]) -> RunwayCapacityEstimate:
+    """计算跑道小时综合通行能力 (RAR)。"""
+    strip_status: Dict[int, List[RunwayEndEvaluation]] = {}
+    for e in evaluations:
+        strip_status.setdefault(e.strip_index, []).append(e)
+
+    total_strips = max(len(strip_status), 1)
+    usable_names = []
+    strip_factors = []
+
+    for idx, ends in strip_status.items():
+        # 一条物理跑道取其最好的一个端点
+        best_end = max(ends, key=lambda x: x.suitability_score)
+        if best_end.status == "PROHIBITED":
+            strip_factors.append(0.0)
+        elif best_end.status == "RESTRICTED":
+            strip_factors.append(0.45)
+            usable_names.append(f"{best_end.designator}(降级)")
+        else:
+            strip_factors.append(1.0)
+            usable_names.append(best_end.designator)
+
+    nominal = AIRPORT_NOMINAL_CAPACITY.get(airport, total_strips * 28)
+    effective_ratio = float(sum(strip_factors)) / float(total_strips)
+    effective = int(round(nominal * effective_ratio))
+    
+    if effective_ratio >= 0.85:
+        status_zh = "容量充裕 (常态放行)"
+        note = "所有跑道气象条件良好，机场维持最高设计通行能力。"
+    elif effective_ratio >= 0.50:
+        status_zh = "中度缩减 (拉大进近间隔)"
+        note = "部分跑道受侧风影响降级，雷达引导间隔拉大至 1.5 倍。"
+    elif effective_ratio >= 0.20:
+        status_zh = "严重受限 (建议部分调时)"
+        note = "仅剩单跑道勉强可用，每小时接收架次严重受抑，建议调减进港流量。"
+    else:
+        status_zh = "容量归零 (启动备降预案)"
+        note = "全部跑道越限停用，建议立即停止本场起降，启动大面积航班备降。"
+
+    return RunwayCapacityEstimate(
+        nominal_hourly=nominal,
+        effective_hourly=effective,
+        capacity_ratio=round(effective_ratio, 3),
+        status_zh=status_zh,
+        usable_runways=usable_names,
+        note=note,
+    )
+
+
+def derive_diversion_advisory(
+    airport: str,
+    now_dec: AtcHorizonDecision,
+    horizon_decs: Dict[int, AtcHorizonDecision]
+) -> AlternateDiversionAdvisory:
+    """推演就近对偶枢纽备降与空中盘旋决策 (Holding vs Diversion)。"""
+    alt_info = PAIRED_ALTERNATES.get(airport, ("ZBAD", "协同备降机场", 60.0))
+    alt_icao, alt_name, distance_km = alt_info
+
+    is_degraded = (
+        now_dec.operational_mode in ("SEVERE_SUSPEND", "SINGLE_RUNWAY_OPS")
+        or (now_dec.capacity is not None and now_dec.capacity.capacity_ratio < 0.6)
+    )
+
+    if not is_degraded:
+        return AlternateDiversionAdvisory(
+            suggested_action="NORMAL",
+            action_zh="常态放行 (Normal Operations)",
+            primary_alternate=alt_icao,
+            alternate_name_zh=alt_name,
+            alternate_distance_km=distance_km,
+            holding_window_min=0,
+            clearing_trend_zh="各时效跑道气象均在标准裕度内，无需等待或备降",
+            reasoning=f"本场当前通行能力充裕。协同备降场预设为【{alt_name} ({alt_icao})】，距离 {distance_km:.0f} km。",
+        )
+
+    # 场面受限：利用预报时效推演未来转好趋势
+    improves_at_step = None
+    improves_at_min = 0
+    
+    for step in [1, 4, 8]:
+        if step in horizon_decs:
+            h_dec = horizon_decs[step]
+            if h_dec.best_arrival and h_dec.best_arrival.crosswind < now_dec.crosswind_limit_ms:
+                improves_at_step = step
+                improves_at_min = h_dec.horizon_minutes
+                break
+
+    if improves_at_step is not None and improves_at_min <= 60:
+        return AlternateDiversionAdvisory(
+            suggested_action="HOLDING",
+            action_zh="建议空中盘旋等待 (Holding Buffer)",
+            primary_alternate=alt_icao,
+            alternate_name_zh=alt_name,
+            alternate_distance_km=distance_km,
+            holding_window_min=improves_at_min,
+            clearing_trend_zh=f"模型预报 {improves_at_min} 分钟后风切变/侧风将回落至安全线以下",
+            reasoning=f"当前主跑道强侧风但属快速过境扰动，预报未来 {improves_at_min} 分钟内具备恢复条件。建议航油裕度 ≥ {improves_at_min + 15} min 的航班进入等待航线；油量告警机组推荐备降【{alt_name}】。",
+        )
+    else:
+        return AlternateDiversionAdvisory(
+            suggested_action="DIVERT_NOW",
+            action_zh="立即组织航线备降 (Divert to Alternate)",
+            primary_alternate=alt_icao,
+            alternate_name_zh=alt_name,
+            alternate_distance_km=distance_km,
+            holding_window_min=0,
+            clearing_trend_zh="预报未来 2 小时风况持续超限，无可靠好转窗口",
+            reasoning=f"本场跑道容量接近归零且长时态势恶化，空中等待将徒增燃油消耗。系统自动联动协同枢纽【{alt_name} ({alt_icao})】，相距仅 {distance_km:.0f} km，建议空管立即启动进港备降分流程序。",
+        )
 
 
 def compute_atc_horizon_decision(
@@ -321,6 +484,8 @@ def compute_atc_horizon_decision(
         else:
             op_summary = "常规运行。"
             
+    capacity_est = estimate_runway_capacity(airport, sorted_evals)
+            
     return AtcHorizonDecision(
         horizon_step=horizon_step,
         horizon_minutes=horizon_minutes,
@@ -331,6 +496,7 @@ def compute_atc_horizon_decision(
         best_arrival=best_arrival,
         best_departure=best_departure,
         all_evaluations=sorted_evals,
+        capacity=capacity_est,
         crosswind_limit_ms=restricted_ms,
         crosswind_danger_ms=danger_ms,
     )
@@ -405,10 +571,13 @@ def build_atc_decision_matrix(
     else:
         flow = "常规运行流"
         
+    diversion_adv = derive_diversion_advisory(airport, now_dec, horizon_map)
+
     return AtcDecisionMatrix(
         airport=airport,
         now=now_dec,
         horizons=horizon_map,
         runway_switch_warning=switch_warning,
         recommended_flow=flow,
+        diversion_advisory=diversion_adv,
     )

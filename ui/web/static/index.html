@@ -128,6 +128,46 @@
           </div>
         </div>
 
+        <!-- 跑道实时通行能力 (RAR) -->
+        <div class="atc-capacity-card" id="atc-capacity-card">
+          <div class="cap-header">
+            <span class="cap-label">跑道综合通行能力 (RAR)</span>
+            <span class="cap-badge" id="atc-cap-badge">容量充裕</span>
+          </div>
+          <div class="cap-metric-row">
+            <div class="cap-numbers">
+              <span class="cap-eff" id="atc-cap-eff">—</span>
+              <span class="cap-slash">/</span>
+              <span class="cap-nom" id="atc-cap-nom">—</span>
+              <span class="cap-unit">架次/h</span>
+            </div>
+            <div class="cap-ratio" id="atc-cap-ratio">100%</div>
+          </div>
+          <div class="cap-bar-track">
+            <div class="cap-bar-fill" id="atc-cap-bar" style="width: 100%;"></div>
+          </div>
+          <div class="cap-usable-row">
+            <span class="dim">具备起降条件跑道:</span>
+            <span class="cap-usable-val" id="atc-cap-usable">—</span>
+          </div>
+        </div>
+
+        <!-- 协同备降与盘旋推演 (Holding vs Diversion) -->
+        <div class="atc-diversion-card" id="atc-diversion-card">
+          <div class="div-header">
+            <span class="div-label">协同备降与等待推演</span>
+            <span class="div-action-badge" id="atc-div-action">常态放行</span>
+          </div>
+          <div class="div-hub-row">
+            <span class="div-hub-icon">✈️</span>
+            <span class="div-hub-text" id="atc-div-hub">—</span>
+          </div>
+          <div class="div-trend-row" id="atc-div-trend-row">
+            <span class="div-trend-text" id="atc-div-trend">—</span>
+          </div>
+          <div class="div-reason-box" id="atc-div-reason">—</div>
+        </div>
+
         <div class="block">
           <div class="block-title">空管简要指令</div>
           <div id="atc-summary" class="atc-summary-text">—</div>

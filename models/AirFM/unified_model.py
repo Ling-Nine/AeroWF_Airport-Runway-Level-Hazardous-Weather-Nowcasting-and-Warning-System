@@ -985,11 +985,12 @@ class UnifiedSeries2Vec(nn.Module):
         if self.exo_post is not None:
             exo_embed = intermediate.get('exo_embed')
             if exo_embed is not None:
-                # (B, C, T) -> mean over time -> (B, C) -> token, concatenated so the
-                # head always sees the METAR rather than a scaled-down offset of it.
                 features = torch.cat(
                     [features, self.exo_post(exo_embed.mean(dim=-1))], dim=-1
                 )
+            else:
+                zero_exo = torch.zeros((features.shape[0], self.input_channels), device=features.device, dtype=features.dtype)
+                features = torch.cat([features, self.exo_post(zero_exo)], dim=-1)
         logits = self.classifier(features)
         return logits
 
@@ -1044,6 +1045,9 @@ class UnifiedSeries2Vec(nn.Module):
                 features = torch.cat(
                     [features, self.exo_post(exo_embed.mean(dim=-1))], dim=-1
                 )
+            else:
+                zero_exo = torch.zeros((features.shape[0], self.input_channels), device=features.device, dtype=features.dtype)
+                features = torch.cat([features, self.exo_post(zero_exo)], dim=-1)
         logits = self.classifier(features)
 
         # 2. Forecast Branch

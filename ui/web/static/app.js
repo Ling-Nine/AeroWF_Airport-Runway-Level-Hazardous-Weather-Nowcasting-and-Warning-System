@@ -957,6 +957,49 @@ function renderAtcDecision() {
   // 6. 空管简要指令
   if ($('atc-summary')) $('atc-summary').textContent = now.operational_summary || '气象运行条件良好。';
 
+  // 6.1 跑道实时通行能力 (RAR)
+  const cap = now.capacity;
+  if (cap) {
+    if ($('atc-cap-eff')) $('atc-cap-eff').textContent = cap.effective_hourly;
+    if ($('atc-cap-nom')) $('atc-cap-nom').textContent = cap.nominal_hourly;
+    const ratioPct = Math.round(cap.capacity_ratio * 100);
+    if ($('atc-cap-ratio')) $('atc-cap-ratio').textContent = `${ratioPct}%`;
+    const bar = $('atc-cap-bar');
+    if (bar) {
+      bar.style.width = `${Math.min(100, Math.max(0, ratioPct))}%`;
+      bar.style.backgroundColor = ratioPct >= 80 ? '#10B981' : (ratioPct >= 50 ? '#F59E0B' : '#EF4444');
+    }
+    const capBadge = $('atc-cap-badge');
+    if (capBadge) {
+      capBadge.textContent = cap.status_zh.split(' ')[0] || '容量充裕';
+      capBadge.style.color = ratioPct >= 80 ? '#10B981' : (ratioPct >= 50 ? '#F59E0B' : '#EF4444');
+      capBadge.style.background = ratioPct >= 80 ? 'rgba(16, 185, 129, 0.15)' : (ratioPct >= 50 ? 'rgba(245, 158, 11, 0.15)' : 'rgba(239, 68, 68, 0.2)');
+    }
+    if ($('atc-cap-usable')) {
+      $('atc-cap-usable').textContent = cap.usable_runways && cap.usable_runways.length > 0 ? cap.usable_runways.join(', ') : '无可用跑道';
+    }
+  }
+
+  // 6.2 协同备降与盘旋决策推演 (Holding vs Diversion)
+  const div = atc.diversion_advisory;
+  if (div) {
+    const divAction = $('atc-div-action');
+    if (divAction) {
+      divAction.textContent = div.action_zh.split(' ')[0] || '常态放行';
+      divAction.style.color = div.suggested_action === 'NORMAL' ? '#10B981' : (div.suggested_action === 'HOLDING' ? '#F59E0B' : '#EF4444');
+      divAction.style.background = div.suggested_action === 'NORMAL' ? 'rgba(16, 185, 129, 0.15)' : (div.suggested_action === 'HOLDING' ? 'rgba(245, 158, 11, 0.15)' : 'rgba(239, 68, 68, 0.2)');
+    }
+    if ($('atc-div-hub')) {
+      $('atc-div-hub').textContent = `协同备降场: ${div.alternate_name_zh} (${div.primary_alternate}) · 直线航距 ${div.alternate_distance_km.toFixed(0)} km`;
+    }
+    if ($('atc-div-trend')) {
+      $('atc-div-trend').textContent = div.clearing_trend_zh;
+    }
+    if ($('atc-div-reason')) {
+      $('atc-div-reason').textContent = div.reasoning;
+    }
+  }
+
   // 7. 跑道适航排名列表
   const evalList = $('atc-eval-list');
   if (evalList) {

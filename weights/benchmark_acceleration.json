@@ -1,0 +1,12 @@
+{
+  "torchscript_path": "D:\\AeroWF\\weights\\best_model.torchscript.pt",
+  "torchscript_size_mb": 22.11,
+  "fp32_p50_ms": 16.97,
+  "fp32_p95_ms": 37.92,
+  "fp16_p50_ms": 20.28,
+  "fp16_p95_ms": 20.62,
+  "torchscript_p50_ms": 11.63,
+  "torchscript_p95_ms": 11.76,
+  "batch16_per_sample_ms": 1.28,
+  "batch16_throughput_fps": 783.0
+}

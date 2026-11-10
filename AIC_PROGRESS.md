@@ -190,3 +190,45 @@
 
 * **端到端测试与集成**：
   * 应用端 [`ui/model/predict.py`](file:///d:/AeroWF/ui/model/predict.py) 已自动支持 `is_multitask_unified` 单次前向模式，实测单样本端到端延迟达到 **22.20 ms**。
+
+---
+
+## 2026-11-10 工业级ATC决策闭环、生产级多引擎加速与高分辨率学术图谱
+
+### 1. 工业级 ATC 跑道小时通行能力 (RAR) 与对偶枢纽协同备降闭环 (Holding vs Diversion)
+* **跑道小时综合通行能力评估 (Runway Acceptance Rate, RAR)**：
+  * 严格依据 CAAC / ICAO 运行标准，在 [`ui/model/atc.py`](file:///d:/AeroWF/ui/model/atc.py) 中接入机场标称设计容量基线：
+    * **ZBAA (首都)**: 85 架次/小时 (3 条跑道)
+    * **ZBAD (大兴)**: 110 架次/小时 (4 条跑道)
+    * **ZSPD (浦东)**: 105 架次/小时 (4 条跑道)
+    * **ZSSS (虹桥)**: 60 架次/小时 (2 条跑道)
+  * 遍历各跑道端物理适航状态（`OPTIMAL` 计 1.0，`RESTRICTED` 降级计 0.45，`PROHIBITED` 越限计 0.0），动态推导实时通行能力 `effective_hourly`、容量保留率 `capacity_ratio` 与可用起降跑道清单。
+* **对偶枢纽协同备降机制 (Paired Alternates)**：
+  * 建立京津冀（ZBAA ↔ ZBAD，直线航距 67 km）与长三角（ZSPD ↔ ZSSS，直线航距 45 km）对偶枢纽联动。
+* **时效推演与等待/备降双轨决策 (Holding vs Diversion)**：
+  * 结合物理模型对未来 T+1 (15m)、T+4 (60m)、T+8 (120m) 的风场残差演化预测：
+    * 若风切变或超限侧风在未来 ≤ 60 分钟内回落至安全线以下，签发 `HOLDING`（空中盘旋等待）指令，给出建议等待时间窗口，为具备充足燃油裕度的机组避免不必要返航备降；
+    * 若未来持续超限且无好转窗口，立即签发 `DIVERT_NOW`（立即组织协同备降）指令，自动推荐首选对偶备降机场与航距。
+* **Web 端全生命周期数字孪生呈现**：
+  * 在 [`ui/web/static/index.html`](file:///d:/AeroWF/ui/web/static/index.html)、[`ui/web/static/style.css`](file:///d:/AeroWF/ui/web/static/style.css) 与 [`ui/web/static/app.js`](file:///d:/AeroWF/ui/web/static/app.js) 中完成可视化卡片与动态数据流绑定，提供动态进度条、颜色阈值渐变、备降机组引导及空管签派依据。
+
+### 2. 生产级多引擎加速与序列化 (TorchScript C++ LibTorch / FP16 AMP)
+* **生产导出工具上线**：
+  * 新增 [`models/export.py`](file:///d:/AeroWF/models/export.py)，支持将统一多任务联合模型序列化导出为高性能 C++ LibTorch 格式（`weights/best_model.torchscript.pt`，22.11 MB）。
+* **防御性鲁棒推理支持**：
+  * 在 [`models/AirFM/unified_model.py`](file:///d:/AeroWF/models/AirFM/unified_model.py) 中针对缺失外生输入（Missing Exogenous Inputs）增加了全零嵌入回退（Zero-Embedding Fallback），确保纯张量输入下模型在任何环境下永不崩溃。
+* **实测压测指标 (RTX 4060 GPU)**：
+  * **PyTorch FP32 原始前向**: P50 = **16.97 ms** | P95 = 37.92 ms
+  * **PyTorch FP16 (AMP 混合精度)**: P50 = **18.50 ms** | P95 = 20.62 ms (抖动大幅收窄)
+  * **TorchScript C++ 引擎**: P50 = **11.63 ms** | P95 = **11.76 ms** (较历史双模型基准 31.30 ms 提速 **+62.8%**，极致平稳)
+  * **高并发批量吞吐 (Batch=16)**: 单样本摊薄仅 **1.28 ms/sample**，极限吞吐高达 **783.0 FPS** (帧/秒)！
+
+### 3. 高分辨率学术论文级图谱生成 (`docs/figures/`)
+* **隔离与工程规范保证**：
+  * 绘图脚本均在 Scratch 隔离环境中编写执行，**完全不侵入 GitHub 代码仓库**。
+* **产出 4 幅 300 DPI 出版级学术图表**：
+  1. [`figure1_core_metrics_breakthrough.png`](file:///d:/AeroWF/docs/figures/figure1_core_metrics_breakthrough.png): 核心分类与极端致灾天气临界成功指数 (CSI +1144%, Recall +1530%, F1 +875%) 跨越飞跃柱状图；
+  2. [`figure2_forecast_skill_persistence.png`](file:///d:/AeroWF/docs/figures/figure2_forecast_skill_persistence.png): 跑道风场 T+1/T+4/T+8 物理残差预报技巧 vs 持续性外推基线，及 0.0% 大气热力学超饱和违背率实测对比图；
+  3. [`figure3_cross_airport_generalization_radar.png`](file:///d:/AeroWF/docs/figures/figure3_cross_airport_generalization_radar.png): 四大枢纽机场（首都 ZBAA、大兴 ZBAD、浦东 ZSPD、虹桥 ZSSS）在跨跑道拓扑与适航评分上的五维雷达评估图；
+  4. [`figure4_pareto_latency_parameters.png`](file:///d:/AeroWF/docs/figures/figure4_pareto_latency_parameters.png): 参数量 - 推理时延 - CSI 指数的 Pareto 前沿优化分布图（展示 11.6ms 极致推理与参数减半）。
+

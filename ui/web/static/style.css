@@ -588,6 +588,145 @@ html, body {
   color: #EF4444;
 }
 
+/* ATC 跑道通行能力卡片 (RAR) */
+.atc-capacity-card {
+  margin-top: 8px;
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 8px 10px;
+}
+.cap-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 6px;
+}
+.cap-label {
+  font-size: 11px;
+  color: var(--muted);
+  font-weight: 600;
+}
+.cap-badge {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 3px;
+  background: rgba(16, 185, 129, 0.15);
+  color: #10B981;
+}
+.cap-metric-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  margin-bottom: 4px;
+}
+.cap-numbers {
+  display: flex;
+  align-items: baseline;
+  gap: 3px;
+}
+.cap-eff {
+  font-family: var(--mono);
+  font-size: 20px;
+  font-weight: 800;
+  color: #38BDF8;
+}
+.cap-slash {
+  font-size: 13px;
+  color: var(--muted);
+}
+.cap-nom {
+  font-family: var(--mono);
+  font-size: 14px;
+  color: var(--text);
+  font-weight: 600;
+}
+.cap-unit {
+  font-size: 10px;
+  color: var(--muted);
+}
+.cap-ratio {
+  font-family: var(--mono);
+  font-size: 14px;
+  font-weight: 700;
+  color: #10B981;
+}
+.cap-bar-track {
+  width: 100%;
+  height: 5px;
+  background: rgba(255, 255, 255, 0.08);
+  border-radius: 3px;
+  overflow: hidden;
+  margin-bottom: 6px;
+}
+.cap-bar-fill {
+  height: 100%;
+  background: #10B981;
+  transition: width 0.3s ease, background-color 0.3s;
+}
+.cap-usable-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+}
+.cap-usable-val {
+  font-family: var(--mono);
+  font-weight: 600;
+  color: #E2E8F0;
+}
+
+/* 协同备降与等待推演卡片 */
+.atc-diversion-card {
+  margin-top: 8px;
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 8px 10px;
+}
+.div-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 6px;
+}
+.div-label {
+  font-size: 11px;
+  color: var(--muted);
+  font-weight: 600;
+}
+.div-action-badge {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 3px;
+  background: rgba(16, 185, 129, 0.15);
+  color: #10B981;
+}
+.div-hub-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: #38BDF8;
+  font-weight: 600;
+  margin-bottom: 4px;
+}
+.div-trend-row {
+  font-size: 11px;
+  color: #F59E0B;
+  margin-bottom: 4px;
+}
+.div-reason-box {
+  font-size: 11px;
+  color: var(--muted);
+  line-height: 1.4;
+  background: rgba(0, 0, 0, 0.2);
+  padding: 5px 8px;
+  border-radius: 4px;
+}
+
 .atc-summary-text {
   font-size: 12px;
   color: #E2E8F0;
