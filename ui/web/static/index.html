@@ -65,26 +65,21 @@
     </div>
   </header>
 
-  <!-- ② 航空数字孪生大屏多视图导览 -->
+  <!-- ② 航空数字孪生大屏多视图导览 (Linear/Apple 现代分段导航) -->
   <nav id="view-tabs" class="view-tabs">
     <button class="vtab active" data-view="twin">
       <span class="vtab-icon">✈️</span>
-      <span class="vtab-label">空管态势数字孪生 (ATC Tactical Twin)</span>
-      <span class="vtab-badge">HERO</span>
+      <span class="vtab-label">全屏综合态势 (All-in-One Dashboard)</span>
     </button>
     <button class="vtab" data-view="forecast">
       <span class="vtab-icon">📈</span>
-      <span class="vtab-label">四时效风场预报演化 (Multi-Horizon Forecast)</span>
+      <span class="vtab-label">跑道风场演化 (Multi-Horizon Forecast)</span>
       <span class="vtab-sub">T+15m ~ T+120m</span>
     </button>
     <button class="vtab" data-view="attribution">
       <span class="vtab-icon">🧭</span>
-      <span class="vtab-label">物理量归因与气象全要素 (Attribution & METAR)</span>
+      <span class="vtab-label">物理归因诊断 (Attribution & METAR)</span>
       <span class="vtab-sub">物理归因</span>
-    </button>
-    <button class="vtab" data-view="all">
-      <span class="vtab-icon">🌐</span>
-      <span class="vtab-label">全屏综合总览 (All-in-One Dashboard)</span>
     </button>
   </nav>
 
@@ -253,7 +248,7 @@
         <div id="forecast-reasons"></div>
 
         <div class="block" id="cb-chart-block">
-          <div class="block-title">侧风 vs 阈值 <span class="hint">虚线 = 受限 / 危险阈值</span></div>
+          <div class="block-title">跑道侧风分量与适航阈值</div>
           <div id="cb-chart"></div>
         </div>
       </div>
@@ -293,12 +288,18 @@
 
   </main>
 
-  <!-- ④ 时间轴 -->
-  <section id="panel-timeline" class="panel">
-    <div class="tl-head">
-      <span class="tl-title">④ 风险时间轴</span>
-      <span class="src src-rule">规则口径</span>
-      <span class="src src-model">模型口径</span>
+  <!-- ④ 时间轴与连续观测时序（可折叠） -->
+  <section id="panel-timeline" class="panel collapsible-panel">
+    <div class="tl-head" id="tl-toggle-bar">
+      <div class="tl-head-left">
+        <button class="collapse-toggle-btn" id="btn-collapse-tl" title="展开/收起底部时序观测图表" aria-expanded="true">
+          <span class="chevron-icon" id="tl-chevron">▼</span>
+        </button>
+        <span class="tl-title">④ 风险时程与 24h 连续观测</span>
+        <span class="src src-rule">规则判定</span>
+        <span class="src src-model">气动风场</span>
+        <span class="tl-summary-badge" id="tl-summary-badge">96 帧连续观测 · 15min 步长</span>
+      </div>
       <span class="tl-legend">
         <i class="sw" style="background:var(--normal)"></i>正常
         <i class="sw" style="background:var(--restricted)"></i>受限
@@ -323,12 +324,14 @@
             <option value="0.6">压缩 1500×（0.6 s/条）</option>
           </select>
         </span>
-        <span class="dim" id="tl-hint">← → 逐帧 · Space 播放 · D 关注帧 · A 切机场</span>
+        <span class="dim" id="tl-hint">Space 播放 · D 关注帧 · A 切机场</span>
       </span>
     </div>
     <div id="live-info" hidden></div>
-    <div id="timeline"></div>
-    <div id="series"></div>
+    <div class="tl-collapse-body" id="tl-collapse-body">
+      <div id="timeline"></div>
+      <div id="series"></div>
+    </div>
   </section>
 
   <footer id="footer"></footer>

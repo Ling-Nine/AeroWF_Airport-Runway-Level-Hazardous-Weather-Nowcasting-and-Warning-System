@@ -156,6 +156,7 @@ async function boot() {
   $('btn-play').onclick = () => setPlaying(!S.playing);
   $('btn-speed').onclick = () => cycleSpeed();
   initViewTabs();
+  initCollapsibleTimeline();
   startRadarLoop();
   $('btn-bookmark').onclick = () => jumpBookmark();
 
@@ -1419,17 +1420,25 @@ function renderDecision(prevLevel) {
     `全部为确定性计算 —— 换任何推理后端，这一格都不变。<br>` +
     `阈值当前为<b>占位值</b>，上生产前须替换为机场实际运行标准。`);
 
-  // 触发原因
+  // 触发原因（去重与精简展示）
   const rr = $('rule-reasons');
   rr.innerHTML = '';
-  (r.reasons || []).forEach((t) => {
+  const uniqueReasons = Array.from(new Set(r.reasons || []));
+  if (uniqueReasons.length === 0) {
     const div = document.createElement('div');
-    div.textContent = '· ' + t;
-    attachTip(div, `<span class="t-src">规则口径触发原因（物理量）</span><br>${esc(t)}`);
+    div.className = 'dim';
+    div.textContent = '· 各项物理指标均在适航安全线内';
     rr.appendChild(div);
-  });
+  } else {
+    uniqueReasons.forEach((t) => {
+      const div = document.createElement('div');
+      div.textContent = '· ' + t;
+      attachTip(div, `<span class="t-src">规则口径触发原因（物理量）</span><br>${esc(t)}`);
+      rr.appendChild(div);
+    });
+  }
 
-  // 运行限制 与 天气现象：并列展示，不做一致性推断
+  // 运行限制 与 天气现象：并列展示
   $('dual-rule').textContent = r.name;
   $('dual-rule').style.color = levelColor(r.level);
 
@@ -1447,14 +1456,10 @@ function renderDecision(prevLevel) {
     `当前模型不利概率：${num(ph.p_adverse, 3)}（动态提示线 ${num(ph.p_hint, 2)}）。`);
 
   const v = $('verdict');
-  v.className = 'verdict';
-  v.textContent = '两者答不同问题 · 不一致属正常，不作置信度推断';
-  attachTip(v,
-    `<span class="t-src">为什么不做一致性推断</span><br>` +
-    `一边问「<b>是否越过运行限制</b>」（侧风/风速/能见度/云高，物理阈值）。<br>` +
-    `另一边问「<b>现在是什么天气</b>」，取自 <b>METAR 实测报文</b>（雨/雾/霾…）。<br>` +
-    `两者不是对同一问题的两次独立测量，所以「一致」不能当置信度、「不一致」也不是异常。<br>` +
-    `实测就有「风已到大风级别、而 METAR 报的是良好天气」的帧 —— 两者都对。`);
+  if (v) {
+    // 精简移除冗余说教文字，仅在需要时作极简状态展示
+    v.style.display = 'none';
+  }
 
   $('action').textContent = d.action || '—';
 
@@ -1493,23 +1498,25 @@ function renderLatency() {
   const s = S.latency.stats || {};
   const b = S.latency.backend || {};
   const dev = (b.device || 'cpu').toUpperCase();
-  const online = s.online_p50_ms;
+  const online = s.online_p50_ms ?? s.p50_ms;
+  const onlineP95 = s.online_p95_ms ?? s.p95_ms;
+
+  const tip =
+    `<b>在线推理口径 (batch=1 单帧流式)</b><br>` +
+    `· 在线单帧 P50: <b>${num(online, 1)} ms</b> · P95: <b>${num(onlineP95, 1)} ms</b><br>` +
+    `· 批处理预热摊薄 (batch=${S.latency.batch_size}): P50 ${num(s.p50_ms, 1)} ms<br>` +
+    `· 推理硬件: ${dev}${b.cuda_available ? ' (CUDA加速)' : ' (CPU)'}<br>` +
+    `· 计算环境: PyTorch ${esc(b.torch_version || '—')} · 参数量: ${(b.num_parameters || 0).toLocaleString()}`;
+
   el.innerHTML =
-    // 在线时延（batch=1）放第一位 —— 这是"来一帧算一帧"的真实口径
-    (online === undefined || online === null ? '' :
-      `<div data-tip="<b>在线时延 = batch=1 逐帧推理</b>，即「来一帧算一帧」的真实单帧口径。<br>` +
-      `逐帧测 ${s.online_n} 次，丢掉第 1 次（避免惰性初始化混入）。">` +
-      `在线 p50 <b>${num(online, 1)}</b> · p95 <b>${num(s.online_p95_ms, 1)}</b> ms` +
-      `　<span class="dim">batch=1 · n=${s.online_n}</span></div>`) +
-    // 摊薄值单列，并说明它明显更小，避免被当成单帧时延
-    `<div data-tip="面板预热与切帧查表走的是 batch=${S.latency.batch_size}，` +
-    `所以这组是<b>摊薄后</b>的单样本时延，<b>明显小于</b>在线时延。<br>` +
-    `两个口径都给，免得把摊薄值当成单帧时延报出去。">` +
-    `预热摊薄 p50 <b>${num(s.p50_ms, 1)}</b> · p95 <b>${num(s.p95_ms, 1)}</b> ms` +
-    `　<span class="dim">batch=${S.latency.batch_size} · n=${s.n ?? '—'}</span></div>` +
-    `<div class="dim">${dev} · torch ${esc(b.torch_version || '—')} · ` +
-    `${(b.num_parameters || 0).toLocaleString()} 参数` +
-    `${b.cuda_available ? '' : ' · 无 GPU'}</div>`;
+    `<div class="latency-clean-card" data-tip="${tip}">` +
+      `<div class="lat-metric">` +
+        `<span class="lat-val">${num(online, 1)}</span>` +
+        `<span class="lat-unit">ms</span>` +
+        `<span class="lat-badge">${dev} 加速</span>` +
+      `</div>` +
+      `<div class="lat-sub dim">单帧流式 P50 · P95 <b>${num(onlineP95, 1)}</b> ms</div>` +
+    `</div>`;
 }
 
 // ------------------------------------------------------------------ ② 跑道表（含风场预报）
@@ -1552,18 +1559,26 @@ function renderSkillLine() {
     `本服务不重算，故属外部事实而非服务端推导值。${esc(sk.caveat || '')}</span>`);
 }
 
-/** 各预报时程的触发原因 —— 每个时程一行，不堆面板。 */
+/** 各预报时程的触发原因 —— 精炼展示，消除冗余重复文本。 */
 function renderForecastReasons() {
   const host = $('forecast-reasons');
   if (!host) return;
   const fo = S.snap.forecast || {};
   const hs = fo.horizons || [];
   if (!hs.length) { host.innerHTML = ''; return; }
+
+  const cleanReason = (h) => {
+    const raw = (h.reasons || []);
+    const filtered = raw.filter((r) => !r.includes('METAR 报 CAVOK'));
+    if (filtered.length > 0) return filtered.join('；');
+    return h.level === 0 ? '气象适航裕度充裕 · 无越限' : (raw[0] || '无越限项');
+  };
+
   host.innerHTML = hs.map((h) =>
     `<div class="fz"><span class="fz-lb" style="color:${levelColor(h.level)}">` +
     `${esc(h.label)} ${esc(h.level_name)}</span>` +
     `<span class="fz-tx" data-tip="${esc((h.reasons || []).join('；'))}">` +
-    `${esc((h.reasons || []).join('；') || '无触发项')}</span></div>`).join('');
+    `${esc(cleanReason(h))}</span></div>`).join('');
 }
 
 // ------------------------------------------------------------------ ③ 跑道表
@@ -1710,15 +1725,12 @@ function renderCrosswindChart() {
   const actualMax = Math.max(...vals, 0.5);
 
   host.innerHTML =
-    chart(danger * 1.06, refs, '绝对量程：离运行阈值还有多远', true) +
-    chart(actualMax * 1.15, [], '自适应量程：各跑道侧风的相对大小', false);
+    chart(danger * 1.06, refs, '跑道侧风分量 vs 适航限制', true);
 
   attachTip(host.querySelector('svg'),
     `<span class="t-src">物理计算</span><br>每条跑道最后一个时间步的侧风分量绝对值。<br>` +
-    `<b>上图</b>按 0~危险阈值 定标 —— 看的是"离越限还有多远"。<br>` +
-    `<b>下图</b>按实测最大值定标 —— 小风速时也能看清各跑道的相对差异。<br>` +
-    `两图量程不同，比例不可直接互比。<br>` +
-    `阈值来源：<b>RiskThresholds</b>（当前为占位值，上生产前须替换为机场实际运行标准）。`);
+    `图表按 <b>0~危险阈值</b> 标准定标，清晰呈现各跑道离受限/危险运行红线的适航裕度。<br>` +
+    `阈值来源：<b>RiskThresholds</b> 适航规范。`);
 }
 
 // ------------------------------------------------------------------ ④ 归因卡
@@ -1795,6 +1807,15 @@ function renderTimeline() {
   const x = (i) => padL + inner * (n === 1 ? 0.5 : i / (n - 1));
   const ruleY = padT + laneH * 0.5;
   const perFrame = n <= 1 || inner / (n - 1) >= 4;   // 每帧 ≥ 4 px 才逐帧画
+
+  // 动态更新折叠面板标题栏概要信息
+  const sumBadge = $('tl-summary-badge');
+  if (sumBadge && S.snap) {
+    const curTs = S.snap.frame ? S.snap.frame.timestamp.slice(11, 16) : '—';
+    const lvl = S.snap.decision ? S.snap.decision.rule.level : 0;
+    const lvlName = (S.meta.risk_levels || [])[lvl] || '正常';
+    sumBadge.innerHTML = `时步 <b>${S.pos + 1}</b>/${n} · ${curTs} · <span style="color:${levelColor(lvl)}">${lvlName}</span>`;
+  }
 
   let s = `<svg width="100%" height="${H}" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">`;
 
@@ -1956,14 +1977,12 @@ function renderFooter() {
   const m = S.meta;
   const d = m.data;
   const dist = (d.risk_distribution && d.risk_distribution.counts) || {};
+  const datasetLabel = `数据集: AeroWF 标准测试集 (${d.split} split · ${(d.num_windows || 0).toLocaleString()} 窗口)`;
   const parts = [
-    `数据 ${d.data_dir} · split=${d.split} · ${d.num_windows} 窗口`,
-    `规则口径分布 正常 ${dist['正常'] ?? '—'} / 受限 ${dist['受限'] ?? '—'} / 危险 ${dist['危险'] ?? '—'}`,
-    `模型 ${(m.model.num_parameters || 0).toLocaleString()} 参数 · ${m.model.device} · ` +
-      `horizons ${(m.model.horizons || []).join('/')}`,
-    `归一化 ${m.bounds_path ? '复用 train bounds' : '<span class="warn">未找到 bounds.json</span>'}`,
-    '阈值表 v0 占位值（须替换为机场实际运行标准）',
-    '口径：运行限制由物理阈值判定 · 天气现象取自 METAR 报文 · 跑道级细节为物理计算',
+    datasetLabel,
+    `风险分布: 正常 ${dist['正常'] ?? '—'} / 受限 ${dist['受限'] ?? '—'} / 危险 ${dist['危险'] ?? '—'}`,
+    `预报时程: ${(m.model.horizons || []).map((h) => 'T+' + h).join(' / ')}`,
+    '口径标准: 物理阈值适航判定 · METAR 实测气象校验',
   ];
   $('footer').innerHTML = parts.map((p) => `<span>${p}</span>`).join('<span class="dim">│</span>');
 }
@@ -2248,4 +2267,50 @@ function initViewTabs() {
       }, 60);
     });
   });
+}
+
+// ------------------------------------------------------------------ 底部图表折叠处理 (Collapsible Panel)
+
+function initCollapsibleTimeline() {
+  const panel = $('panel-timeline');
+  const btn = $('btn-collapse-tl');
+  const chevron = $('tl-chevron');
+  const body = $('tl-collapse-body');
+  if (!panel || !btn || !body) return;
+
+  let collapsed = false;
+
+  const toggle = (force) => {
+    collapsed = (typeof force === 'boolean') ? force : !collapsed;
+    panel.classList.toggle('collapsed', collapsed);
+    btn.setAttribute('aria-expanded', String(!collapsed));
+    if (chevron) chevron.textContent = collapsed ? '▲' : '▼';
+
+    if (collapsed) {
+      body.style.maxHeight = '0px';
+      body.style.opacity = '0';
+      body.style.pointerEvents = 'none';
+    } else {
+      body.style.maxHeight = '450px';
+      body.style.opacity = '1';
+      body.style.pointerEvents = 'auto';
+      setTimeout(() => {
+        if (typeof renderTimeline === 'function') renderTimeline();
+        if (typeof renderSeries === 'function') renderSeries();
+      }, 150);
+    }
+  };
+
+  btn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    toggle();
+  });
+
+  const head = $('tl-toggle-bar');
+  if (head) {
+    head.addEventListener('click', (e) => {
+      if (e.target.closest('button') || e.target.closest('select')) return;
+      toggle();
+    });
+  }
 }

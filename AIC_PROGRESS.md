@@ -272,3 +272,21 @@
   * 云端画板链接：[AeroWF_Academic_Figures (Figma Design)](https://www.figma.com/design/VhHmJ2Sdz6NFgsDuV1o4Rn)
   * 全部 4 幅图均作为原生可编辑矢量节点树（Vector Node Trees）成功导入画板，支持在 Figma 中直接自由解组、调整配色、导出 PDF/SVG。
 
+### 18. 前端界面精简与现代化 UI/UX 体验重构 (Linear / Apple 质感升级)
+* **底部时序图表模块折叠交互 (Collapsible Panel)**：
+  * 在 [`ui/web/static/index.html`](file:///d:/AeroWF/ui/web/static/index.html) 中将底部时间轴与 24h 连续观测时序重构为折叠面板（`collapsible-panel`），引入平滑的高度与透明度贝塞尔缓动过渡动画（`transition: max-height 0.3s cubic-bezier(0.16, 1, 0.3, 1), opacity 0.25s ease`）；
+  * 折叠状态下自动展示实时摘要 Badge（当前时步、时刻及适航状态），一键展开/收起释放首屏核心垂直空间，并在展开时动态触发矢量宽度自适应重绘。
+* **剔除重复跑道风图，保留绝对量程适航图**：
+  * 在 [`ui/web/static/app.js`](file:///d:/AeroWF/ui/web/static/app.js) 的 `renderCrosswindChart()` 中彻底删除冗余的「自适应量程」图表，仅保留具备真实适航规范价值的「跑道侧风分量 vs 适航限制」绝对量程图；
+  * 重新适配图表内部 Padding 与 SVG 容器高度，消除留白与多余图例说明。
+* **红圈冗余标注文字系统性精简**：
+  * **备降卡片去重**：在 [`ui/model/atc.py`](file:///d:/AeroWF/ui/model/atc.py) 与前端中剔除备降推理文本中对备降机场名称与距离的反复机械式输出，精炼为专业明确的放行/分流管制指令；
+  * **预报原因去重**：优化 `renderForecastReasons()`，消除 CAVOK 正常报文在各时效中连续 3 行重复轰炸的文本堆叠；
+  * **生产级时延遥测精简**：重构 `renderLatency()`，彻底隐藏内部 batch=16 预热摊薄基准与 10M 内部参数等开发杂项（🚫 标注区域），升级为现代紧凑的「在线推理 P50/P95」状态微卡片，高级开发者指标收敛至 Tooltip；
+  * **消除哲学说教**：移除决策面板中关于「两者答不同问题...不作置信度推断」的冗长提示，聚焦核心适航与建议动作；
+  * **底部状态栏去噪**：移除开发机原始文件路径（`D:\MyProject...`）与「归一化采用 train bounds」等内部字样，呈现标准 SaaS 级评估集规范标识。
+* **紫圈导览重复消除与设计系统升级 (Linear / Vercel 现代风格)**：
+  * 追溯并解决 `view-tabs` 中首项「空管态势数字孪生 HERO」与尾项「全屏综合总览 All-in-One Dashboard」功能与布局完全重叠的结构缺陷；
+  * 将导航栏收敛统一为现代分段胶囊控制（Segmented Control）：`🌐 全屏综合态势 (All-in-One)`、`📈 跑道风场演化 (Multi-Horizon Forecast)`、`🧭 物理归因诊断 (Attribution & METAR)`，彻底消除重复标签与廉价感；
+  * 全局引入柔和背景毛玻璃微光（`backdrop-filter: blur(20px)`）、细腻 1px 边框与平滑微交互，大幅提升大屏可视化质感。
+

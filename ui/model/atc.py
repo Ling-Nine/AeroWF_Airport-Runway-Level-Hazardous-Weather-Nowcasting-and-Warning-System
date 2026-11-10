@@ -342,7 +342,7 @@ def derive_diversion_advisory(
             alternate_distance_km=distance_km,
             holding_window_min=0,
             clearing_trend_zh="各时效跑道气象均在标准裕度内，无需等待或备降",
-            reasoning=f"本场当前通行能力充裕。协同备降场预设为【{alt_name} ({alt_icao})】，距离 {distance_km:.0f} km。",
+            reasoning="本场通行能力充裕，各跑道气象裕度达标，维持常态进离港程序。",
         )
 
     # 场面受限：利用预报时效推演未来转好趋势
@@ -377,7 +377,7 @@ def derive_diversion_advisory(
             alternate_distance_km=distance_km,
             holding_window_min=0,
             clearing_trend_zh="预报未来 2 小时风况持续超限，无可靠好转窗口",
-            reasoning=f"本场跑道容量接近归零且长时态势恶化，空中等待将徒增燃油消耗。系统自动联动协同枢纽【{alt_name} ({alt_icao})】，相距仅 {distance_km:.0f} km，建议空管立即启动进港备降分流程序。",
+            reasoning="本场跑道容量受限严重且未来长时态势恶化，空中等待将徒增燃油消耗。系统建议立即启动进港备降分流程序。",
         )
 
 
