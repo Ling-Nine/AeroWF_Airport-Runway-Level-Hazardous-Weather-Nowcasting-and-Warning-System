@@ -160,17 +160,11 @@
           <div class="div-trend-row" id="atc-div-trend-row">
             <span class="div-trend-text" id="atc-div-trend">—</span>
           </div>
-          <div class="div-reason-box" id="atc-div-reason">—</div>
         </div>
 
         <div class="block">
           <div class="block-title">空管简要指令</div>
           <div id="atc-summary" class="atc-summary-text">—</div>
-        </div>
-
-        <div class="block">
-          <div class="block-title">双向跑道端适航评分排名 <span class="hint">顺风严控 · 侧风规避</span></div>
-          <div id="atc-eval-list" class="atc-eval-list"></div>
         </div>
       </section>
 
@@ -254,8 +248,17 @@
       </div>
     </section>
 
-    <!-- 右列：触发变量归因 + METAR 实况物理量与时延 -->
+    <!-- 右列：跑道端适航评分排名 + 触发变量归因 + METAR 实况物理量与时延 -->
     <aside class="col-right">
+      <!-- 跑道端适航评分排名 (从左侧移至右侧，实现左右两列高度均衡对称) -->
+      <section class="panel panel-eval" id="panel-eval">
+        <div class="panel-header">
+          <h2>跑道端适航评分排名 <span class="src src-model">气动适航</span></h2>
+          <span class="hint" style="font-size:11px;color:var(--muted)">顺风严控 · 侧风规避</span>
+        </div>
+        <div id="atc-eval-list" class="atc-eval-list"></div>
+      </section>
+
       <!-- ③ 触发变量 -->
       <section class="panel panel-attribution" id="panel-attribution">
         <h2>③ 触发变量归因 <span class="src src-phys">物理归因</span></h2>

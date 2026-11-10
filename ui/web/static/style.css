@@ -363,7 +363,7 @@ html, body {
 
 #grid {
   display: grid;
-  grid-template-columns: 390px minmax(0, 1fr) 370px;
+  grid-template-columns: 380px minmax(0, 1fr) 380px;
   gap: 14px;
   flex: 1 1 auto;
   min-height: 480px;
@@ -376,10 +376,10 @@ html, body {
   min-height: 0;
 }
 
-/* 视图自适应规则：彻底告别拥挤 */
+/* 视图自适应规则：彻底告别拥挤，左右完美对称 */
 #grid[data-view="twin"],
 #grid[data-view="all"] {
-  grid-template-columns: 390px minmax(0, 1fr) 370px;
+  grid-template-columns: 380px minmax(0, 1fr) 380px;
 }
 #grid[data-view="forecast"] {
   grid-template-columns: 1fr;

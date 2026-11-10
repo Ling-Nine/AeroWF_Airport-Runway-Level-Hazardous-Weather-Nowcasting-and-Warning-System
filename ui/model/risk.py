@@ -393,11 +393,8 @@ def rule_level(state: PhysicalState, th: Optional[RiskThresholds] = None):
         level = _worse(level, RISK_RESTRICTED)
         reasons.append("METAR 报有阵风（has_gust=1）")
 
-    if cavok:
-        # CAVOK 与强风可以同时成立（实测过 CAVOK + 30 m/s）。要说清它只管哪三项，
-        # 否则"CAVOK 良好"和"风速越限"并列出现会让人以为哪边算错了。
-        reasons.append("METAR 报 CAVOK：能见度 / 云高 / 天气良好"
-                       + ("（CAVOK **不含风**，风况仍在上方单独判定）" if reasons else ""))
+    if cavok and not reasons:
+        reasons.append("METAR 报 CAVOK：能见度 / 云高 / 天气良好")
     if not reasons:
         reasons.append("无触发项")
     return level, reasons

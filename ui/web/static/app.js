@@ -984,6 +984,7 @@ function renderAtcDecision() {
   // 6.2 协同备降与盘旋决策推演 (Holding vs Diversion)
   const div = atc.diversion_advisory;
   if (div) {
+    const divCard = $('atc-diversion-card');
     const divAction = $('atc-div-action');
     if (divAction) {
       divAction.textContent = div.action_zh.split(' ')[0] || '常态放行';
@@ -996,8 +997,8 @@ function renderAtcDecision() {
     if ($('atc-div-trend')) {
       $('atc-div-trend').textContent = div.clearing_trend_zh;
     }
-    if ($('atc-div-reason')) {
-      $('atc-div-reason').textContent = div.reasoning;
+    if (divCard) {
+      attachTip(divCard, `<span class="t-src">空管协同推演依据</span><br>${esc(div.reasoning)}<br>协同备降场：${esc(div.alternate_name_zh)} (${div.primary_alternate}) · 直线航距 ${div.alternate_distance_km.toFixed(0)} km`);
     }
   }
 
@@ -1420,10 +1421,12 @@ function renderDecision(prevLevel) {
     `全部为确定性计算 —— 换任何推理后端，这一格都不变。<br>` +
     `阈值当前为<b>占位值</b>，上生产前须替换为机场实际运行标准。`);
 
-  // 触发原因（去重与精简展示）
+  // 触发原因（去重与精简展示，彻底过滤掉非致灾性的说明文本如 CAVOK）
   const rr = $('rule-reasons');
   rr.innerHTML = '';
-  const uniqueReasons = Array.from(new Set(r.reasons || []));
+  const rawReasons = (r.reasons || []).filter((t) => !t.includes('CAVOK') && !t.includes('无触发项'));
+  const uniqueReasons = Array.from(new Set(rawReasons));
+
   if (uniqueReasons.length === 0) {
     const div = document.createElement('div');
     div.className = 'dim';
@@ -1432,7 +1435,12 @@ function renderDecision(prevLevel) {
   } else {
     uniqueReasons.forEach((t) => {
       const div = document.createElement('div');
-      div.textContent = '· ' + t;
+      const cleanText = t
+        .replace(/≥\s*危险阈值\s*/g, '超危险线 ')
+        .replace(/≥\s*受限阈值\s*/g, '超受限线 ')
+        .replace(/<\s*危险阈值\s*/g, '低于危险线 ')
+        .replace(/<\s*受限阈值\s*/g, '低于受限线 ');
+      div.textContent = '· ' + cleanText;
       attachTip(div, `<span class="t-src">规则口径触发原因（物理量）</span><br>${esc(t)}`);
       rr.appendChild(div);
     });
