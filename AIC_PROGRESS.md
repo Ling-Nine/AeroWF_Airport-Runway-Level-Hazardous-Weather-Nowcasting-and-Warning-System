@@ -193,9 +193,37 @@
 
 ---
 
+## 2026-11-09 全工程规范性重构、跨平台自适应环境嗅探与物理先验具体致灾天气诊断
+
+### 12. 跨平台多环境自适应嗅探与工程可移植性重构
+* **痛点**：原有批处理脚本硬编码了固定机器路径（如 `D:\Aimage\ComfyUI-aki-v3\python\python.exe` 与硬编码中文字符目录 `UI部分代码/AIC_AEROWF`），且根目录存在冗余散落文件，代码规范与跨机移植性受限。
+* **解决与落地**：
+  * **四级自适应 Python 环境嗅探器**：
+    * 重构 [`run_train.bat`](file:///d:/AeroWF/run_train.bat) 与 [`run_ui.bat`](file:///d:/AeroWF/run_ui.bat)，按优先级自动探测：① 本地 ComfyUI/专用虚拟环境；② Conda 环境；③ Windows `py` 启动器；④ 系统全局 `python`，并提供找不到 Python 时的清晰指引；
+    * 补齐 Linux/macOS 规范脚本 [`run_train.sh`](file:///d:/AeroWF/run_train.sh) 与 [`run_ui.sh`](file:///d:/AeroWF/run_ui.sh)；
+    * 建立一键环境安装引导 [`install_env.bat`](file:///d:/AeroWF/install_env.bat) 与标准依赖清单 [`requirements.txt`](file:///d:/AeroWF/requirements.txt)。
+  * **根目录清爽化与硬编码中文路径剔除**：
+    * 清除根目录历史遗留的重复脚本与冗余文件，恢复纯净的项目树；
+    * 修复 [`run_ui.py`](file:///d:/AeroWF/run_ui.py) 中的候选路径，彻底剔除 `UI部分代码/AIC_AEROWF` 等本地特定路径，支持标准相对路径回退；
+    * 恢复完整的 [`Dataset/`](file:///d:/AeroWF/Dataset/) 目录结构，保证 `main.py` 完整自检通过；
+    * 修复 [`utils/analysis.py`](file:///d:/AeroWF/utils/analysis.py) 中无效转义字符 `\P` 与 [`training/train.py`](file:///d:/AeroWF/training/train.py) 中丢失的 `import torch.nn as nn`。
+
+### 13. 物理先验驱动的具体致灾天气现象诊断 (取代笼统“特殊天气”)
+* **痛点**：当 METAR 例行报文报告良好，但机场受微下冲气流、侧风越限或逆温辐射雾影响触发高风险时，原有 UI 仅粗糙回退为“特殊天气”，无法告诉塔台与机组究竟面临何种具体气象危险。
+* **物理特征反演机制**：
+  * 在 [`ui/model/risk.py`](file:///d:/AeroWF/ui/model/risk.py) 中设计并落地 `diagnose_weather_phenomenon` 物理反演诊断引擎，综合瞬时物理风场、跑道几何夹角、能见度量程、云底高度与阵风标志，给出精准命名的民航具体天气险情：
+    * **`严重强侧风超限`**：主降跑道垂直侧风 $\ge 12.9\text{ m/s}$ (25 kts)，达到复飞与跑道关闭红线；
+    * **`超限强侧风`**：主降跑道垂直侧风 $\ge 7.7\text{ m/s}$ (15 kts)，超出民航常见机型安全裕度；
+    * **`强阵风风切变`**：存在瞬时阵风或主风速 $\ge 15.0\text{ m/s}$，危及进近低空安全；
+    * **`低能见度大雾`**：跑道视程 $\le 3.1\text{ mi}$ (或 $\le 0.93\text{ mi}$ 危险大雾)；
+    * **`超低云覆顶`**：云底高 $\le 1500\text{ ft}$ (或 $\le 500\text{ ft}$ 盲降极限)。
+  * 同步升级 [`ui/web/state.py`](file:///d:/AeroWF/ui/web/state.py) 与 [`ui/web/static/app.js`](file:///d:/AeroWF/ui/web/static/app.js)，全面联动气象提示与物理越限原因。
+
+---
+
 ## 2026-11-10 工业级ATC决策闭环、生产级多引擎加速与高分辨率学术图谱
 
-### 1. 工业级 ATC 跑道小时通行能力 (RAR) 与对偶枢纽协同备降闭环 (Holding vs Diversion)
+### 14. 工业级 ATC 跑道小时通行能力 (RAR) 与对偶枢纽协同备降闭环 (Holding vs Diversion)
 * **跑道小时综合通行能力评估 (Runway Acceptance Rate, RAR)**：
   * 严格依据 CAAC / ICAO 运行标准，在 [`ui/model/atc.py`](file:///d:/AeroWF/ui/model/atc.py) 中接入机场标称设计容量基线：
     * **ZBAA (首都)**: 85 架次/小时 (3 条跑道)
@@ -212,7 +240,7 @@
 * **Web 端全生命周期数字孪生呈现**：
   * 在 [`ui/web/static/index.html`](file:///d:/AeroWF/ui/web/static/index.html)、[`ui/web/static/style.css`](file:///d:/AeroWF/ui/web/static/style.css) 与 [`ui/web/static/app.js`](file:///d:/AeroWF/ui/web/static/app.js) 中完成可视化卡片与动态数据流绑定，提供动态进度条、颜色阈值渐变、备降机组引导及空管签派依据。
 
-### 2. 生产级多引擎加速与序列化 (TorchScript C++ LibTorch / FP16 AMP)
+### 15. 生产级多引擎加速与序列化 (TorchScript C++ LibTorch / FP16 AMP)
 * **生产导出工具上线**：
   * 新增 [`models/export.py`](file:///d:/AeroWF/models/export.py)，支持将统一多任务联合模型序列化导出为高性能 C++ LibTorch 格式（`weights/best_model.torchscript.pt`，22.11 MB）。
 * **防御性鲁棒推理支持**：
@@ -223,7 +251,7 @@
   * **TorchScript C++ 引擎**: P50 = **11.63 ms** | P95 = **11.76 ms** (较历史双模型基准 31.30 ms 提速 **+62.8%**，极致平稳)
   * **高并发批量吞吐 (Batch=16)**: 单样本摊薄仅 **1.28 ms/sample**，极限吞吐高达 **783.0 FPS** (帧/秒)！
 
-### 3. 高分辨率学术论文级图谱生成 (`docs/figures/`)
+### 16. 高分辨率学术论文级图谱生成 (`docs/figures/`)
 * **隔离与工程规范保证**：
   * 绘图脚本均在 Scratch 隔离环境中编写执行，**完全不侵入 GitHub 代码仓库**。
 * **产出 4 幅 300 DPI 出版级学术图表**：
