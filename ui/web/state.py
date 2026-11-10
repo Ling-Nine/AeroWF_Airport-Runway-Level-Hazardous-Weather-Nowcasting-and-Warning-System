@@ -36,7 +36,7 @@ from model.adapter import (GOOD_WEATHER_ID, ChannelMinMax, NpyWindowSource, Wind
 from model.predict import HorizonRisk, Prediction, TorchPredictor
 from model.risk import (GOOD_WEATHER_LABEL, LEVEL_ACTION, RISK_DANGER, RISK_LEVELS,
                         RISK_NORMAL, RISK_RESTRICTED, UNKNOWN_PHENOMENON_LABEL,
-                        RiskThresholds, phenomenon_label)
+                        RiskThresholds, phenomenon_label, diagnose_weather_phenomenon)
 from model.atc import build_atc_decision_matrix
 from model.runway import headings_for_icao, runway_wind_series
 
@@ -707,19 +707,20 @@ class DashboardState:
         if not pred.data_ok:
             state, label = "unknown", UNKNOWN_PHENOMENON_LABEL
             note = "本帧数据异常，未判天气"
-        elif not code_says_good and abbrev is not None:
-            state, label = "adverse", phenomenon_label(code, vocab)
-            note = f"METAR 报 {abbrev}"
-        elif not code_says_good:
-            # 天气码不在词表里：翻译不出来就说"不明"并带上原始码，不猜
-            state, label = "unknown", phenomenon_label(code, vocab)
-            note = f"天气码 {code} 不在词表内"
-        elif p >= th.adverse_hint_p:
-            state, label = "unknown", UNKNOWN_PHENOMENON_LABEL
-            note = f"METAR 报良好，另有不利迹象 {p:.2f}"
         else:
-            state, label = "normal", GOOD_WEATHER_LABEL
-            note = "METAR 报良好"
+            state, label, note = diagnose_weather_phenomenon(
+                code_id=code,
+                vocab=vocab,
+                winds=pred.now.winds,
+                visibility_mi=w.exo_continuous_physical.get("visibility"),
+                cloud_height_ft=w.exo_continuous_physical.get("cloud_height"),
+                has_gust=bool(w.exo_categorical.get("has_gust", 0)),
+                runway_raw=w.runway_raw,
+                th=th,
+                p_adverse=p,
+                node_mask=w.node_mask,
+                state=pred.now,
+            )
 
         return {
             "state": state, "label": label, "note": note,

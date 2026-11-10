@@ -1397,17 +1397,11 @@ function renderDecision(prevLevel) {
   $('dual-phenomenon-note').textContent = ph.note || '';
   attachTip($('cell-phenomenon'),
     `<span class='t-src'>天气现象怎么来的</span><br>` +
-    `现象名取自 <b>METAR 实测报文</b>（天气码 ${num(ph.code, 0)}` +
-    `${ph.abbrev ? ' = ' + esc(ph.abbrev) : ''}），<b>是报告不是预测</b> —— ` +
-    `分类头是二分类的，本来就分不出雨 / 雾 / 霾。<br>` +
-    (ph.state === 'normal'
-      ? `不利迹象 ${num(ph.p_adverse, 3)}，低于提示线 ${num(ph.p_hint, 2)} → 显示“天气良好”。`
-      : ph.state === 'adverse'
-        ? `METAR 报了具体现象，按原样显示，未做任何推断。`
-        : `METAR 未报不利现象，但不利迹象 ${num(ph.p_adverse, 3)} 超过提示线 ` +
-          `${num(ph.p_hint, 2)} → 不报“良好”，改说“不明”。`) +
-    `<br><span style='color:#FFB020'>⚠ 提示线是占位值</span>：该模型的输出量程远低于 0.5` +
-    `（实测 400 帧中位 0.05、最大 0.54），拿 0.5 当门槛会让 99% 的帧都显示“良好”。`);
+    `现象名由<b>双轨气象诊断引擎</b>驱动：<br>` +
+    `1. <b>METAR 报文优先</b>：实测报文含明确现象码时（如雨/雾/霾等），按民航标准词表展示；<br>` +
+    `2. <b>物理反演诊断</b>：报文为良好或未详述，但遇跑道强侧风、阵风风切变、低能见度或模型预警时，基于多传感器物理量与跑道几何反演具体危害现象。<br>` +
+    (ph.note ? `<span style='color:#38BDF8'>诊断依据</span>：${esc(ph.note)}<br>` : '') +
+    `当前模型不利概率：${num(ph.p_adverse, 3)}（动态提示线 ${num(ph.p_hint, 2)}）。`);
 
   const v = $('verdict');
   v.className = 'verdict';

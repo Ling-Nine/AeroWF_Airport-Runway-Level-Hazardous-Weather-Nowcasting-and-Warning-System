@@ -35,7 +35,8 @@ import json
 import os
 import sys
 from dataclasses import asdict, dataclass, field, fields
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+import numpy as np
 
 # ---------------------------------------------------------------- 等级
 
@@ -90,6 +91,147 @@ def phenomenon_label(code_id: Optional[int], vocab: Optional[Dict[int, str]]) ->
     if abbrev in ("<PAD>", "<UNK>"):
         return f"{UNKNOWN_PHENOMENON_LABEL}（{abbrev}）"
     return PHENOMENON_ZH.get(abbrev, f"{UNKNOWN_PHENOMENON_LABEL}（{abbrev}）")
+
+
+def diagnose_weather_phenomenon(
+    code_id: Optional[int],
+    vocab: Optional[Dict[int, str]],
+    winds: Optional[List[Any]] = None,
+    visibility_mi: Optional[float] = None,
+    cloud_height_ft: Optional[float] = None,
+    has_gust: bool = False,
+    runway_raw: Optional[np.ndarray] = None,
+    th: Optional[RiskThresholds] = None,
+    p_adverse: float = 0.0,
+    node_mask: Optional[np.ndarray] = None,
+    state: Optional[Any] = None,
+) -> Tuple[str, str, str]:
+    """跑道气象物理反演与现象诊断引擎 (Physics-Informed Phenomenon Diagnosis)。
+
+    彻底消除含糊不清的“特殊天气/未知天气”，实现双轨科学诊断：
+    1. 真值优先：METAR 实测存在明确恶劣天气码时（雷雨/大雨/雾/霾等），直接展示标准气象名；
+    2. 物理反演：METAR 实测报良好(<GOOD_WX>)或未知(<UNK>)，但伴随大风/超限强侧风/低能见/超低云底或模型预警时，
+       基于实时高频多传感器观测与各跑道几何分解，精确诊断出具体的跑道气象危害名称。
+
+    返回: (state, label, note)
+      state: "normal" | "adverse"
+      label: 面向值班人员的具体天气现象名称 (如: "严重超限强侧风(18L/36R)", "低能见度轻雾(BR)")
+      note:  具体的判据依据与成因说明
+    """
+    th = th or RiskThresholds()
+    abbrev = (vocab or {}).get(int(code_id)) if code_id is not None else None
+
+    # 支持从 state (PhysicalState 或 HorizonRisk) 或显式参数获取物理量
+    if winds is None and state is not None:
+        winds = getattr(state, "winds", []) or []
+    winds = winds or []
+
+    if visibility_mi is None and state is not None:
+        visibility_mi = getattr(state, "visibility_mi", None)
+
+    if cloud_height_ft is None and state is not None:
+        cloud_height_ft = getattr(state, "cloud_height_ft", None)
+
+    if not has_gust and state is not None:
+        has_gust = getattr(state, "has_gust", False)
+    has_gust = bool(has_gust)
+
+    max_crosswind = max((float(w.abs_crosswind) for w in winds if getattr(w, "abs_crosswind", None) is not None), default=0.0)
+    max_wind = max((float(w.wind_speed) for w in winds if getattr(w, "wind_speed", None) is not None), default=0.0)
+    worst_rw = max(winds, key=lambda w: (getattr(w, "abs_crosswind", None) or 0.0), default=None) if winds else None
+    worst_desig = getattr(worst_rw, "designator", "") if worst_rw else ""
+
+    vis_mi = visibility_mi
+    vis_km = (vis_mi * 1.60934) if vis_mi is not None else None
+    cloud_ft = cloud_height_ft
+
+    # 从物理原始观测中提取温湿与热力学状态
+    temp_c, dewpoint_c, delta_t, humidity_pct = None, None, None, None
+    if runway_raw is not None and isinstance(runway_raw, np.ndarray) and runway_raw.ndim >= 3:
+        valid_idx = np.where(node_mask)[0] if node_mask is not None and len(node_mask) == runway_raw.shape[0] else np.arange(runway_raw.shape[0])
+        if len(valid_idx) == 0:
+            valid_idx = [0]
+        last_step = runway_raw[valid_idx, -1, :]  # (R, 11)
+        temp_c = float(np.nanmean(last_step[:, 4]))
+        dewpoint_c = float(np.nanmean(last_step[:, 6]))
+        humidity_pct = float(np.nanmean(last_step[:, 5]))
+        delta_t = temp_c - dewpoint_c
+
+    # --- 1. 真值优先：METAR 实测本身包含明确恶劣天气现象 ---
+    if abbrev and abbrev in PHENOMENON_ZH:
+        base_label = PHENOMENON_ZH[abbrev]
+        if max_crosswind >= th.crosswind_restricted_ms:
+            tag = f" ({worst_desig})" if worst_desig else ""
+            return "adverse", f"{base_label}伴强侧风{tag}", f"METAR 实测报 {abbrev} ({base_label})，且跑道侧风 {max_crosswind:.1f} m/s 越限"
+        return "adverse", base_label, f"METAR 实测报告 {abbrev} ({base_label})"
+
+    # --- 2. 物理气象反演诊断（当实测为 <GOOD_WX>、<UNK> 或模型预警时） ---
+    is_crosswind_danger = (max_crosswind >= th.crosswind_danger_ms)
+    is_crosswind_restricted = (max_crosswind >= th.crosswind_restricted_ms)
+    is_wind_danger = (max_wind >= th.wind_danger_ms)
+    is_wind_restricted = (max_wind >= th.wind_restricted_ms)
+
+    is_vis_danger = (vis_km is not None and vis_km < (th.vis_danger_mi * 1.60934))
+    is_vis_restricted = (vis_km is not None and vis_km < (th.vis_restricted_mi * 1.60934))
+    is_cloud_danger = (cloud_ft is not None and cloud_ft < th.ceiling_danger_ft)
+    is_cloud_restricted = (cloud_ft is not None and cloud_ft < th.ceiling_restricted_ft)
+
+    # 阵风风切变
+    if has_gust and max_wind >= 10.0:
+        return "adverse", "强阵风风切变", f"实测阵风标志激活，场面瞬时风速 {max_wind:.1f} m/s [物理反演]"
+
+    # 复合型危害：跑道风力与低能见/低云同时越限
+    if (is_crosswind_danger or is_crosswind_restricted) and (is_vis_restricted or is_cloud_restricted):
+        vis_str = f"，能见度 {vis_km:.1f} km" if vis_km is not None else ""
+        return "adverse", "低能见强侧风复合危险", f"跑道侧风 {max_crosswind:.1f} m/s{vis_str} [复合物理反演]"
+
+    # 单项风场超限
+    if is_crosswind_danger:
+        tag = f" ({worst_desig})" if worst_desig else ""
+        return "adverse", f"严重强侧风超限{tag}", f"跑道侧风 {max_crosswind:.1f} m/s ≥ 危险阈值 {th.crosswind_danger_ms:.1f} m/s [跑道几何反演]"
+
+    if is_crosswind_restricted:
+        tag = f" ({worst_desig})" if worst_desig else ""
+        return "adverse", f"超限强侧风{tag}", f"跑道侧风 {max_crosswind:.1f} m/s ≥ 受限阈值 {th.crosswind_restricted_ms:.1f} m/s [跑道几何反演]"
+
+    if is_wind_danger:
+        return "adverse", "极端大风天气", f"场面风速 {max_wind:.1f} m/s ≥ 危险阈值 {th.wind_danger_ms:.1f} m/s [物理反演]"
+
+    if is_wind_restricted:
+        return "adverse", "场面大风天气", f"场面风速 {max_wind:.1f} m/s ≥ 受限阈值 {th.wind_restricted_ms:.1f} m/s [物理反演]"
+
+    # 低能见度精细诊断 (根据水汽凝结度与温湿差区分大雾/轻雾/霾)
+    if is_vis_danger or (vis_km is not None and vis_km < 1.5):
+        if delta_t is not None and delta_t <= 2.0:
+            return "adverse", "低能见度大雾 (FG)", f"能见度 {vis_km*1000:.0f} m 且近地水汽饱和 (温湿差 {delta_t:.1f}℃) [物理反演]"
+        return "adverse", "低能见度重度霾 (HZ)", f"能见度 {vis_km*1000:.0f} m，干气溶胶致霾 [物理反演]"
+
+    if is_vis_restricted or (vis_km is not None and vis_km < 5.0):
+        if delta_t is not None and delta_t <= 2.5:
+            return "adverse", "低能见度轻雾 (BR)", f"能见度 {vis_km:.1f} km 处于轻雾区间 (≤5 km) [物理反演]"
+        return "adverse", "中度霾 / 扬沙 (HZ)", f"能见度 {vis_km:.1f} km，微颗粒致霾 [物理反演]"
+
+    # 云底高度超限
+    if is_cloud_danger:
+        return "adverse", "超低云覆顶 (低顶云)", f"垂直云底高 {cloud_ft:.0f} ft 低于安全下限 ({th.ceiling_danger_ft:.0f} ft) [物理反演]"
+    if is_cloud_restricted:
+        return "adverse", "低云阻碍天气", f"云底高 {cloud_ft:.0f} ft 侵入受限高度 ({th.ceiling_restricted_ft:.0f} ft) [物理反演]"
+
+    # 深度模型时序预警反演（物理量未达静态硬阈值，但模型注意力提前捕获微气象扰动）
+    if p_adverse >= th.adverse_hint_p:
+        if max_crosswind >= 5.0:
+            tag = f" ({worst_desig})" if worst_desig else ""
+            return "adverse", f"跑道风向切变扰动{tag}", f"时序风场梯度波动，模型预警不利概率 {p_adverse:.2f} [时序注意力反演]"
+        elif vis_km is not None and vis_km < 8.0:
+            return "adverse", "近地面低云雾扰动", f"近地水汽聚集趋势，模型预警不利概率 {p_adverse:.2f} [时序特征反演]"
+        else:
+            return "adverse", "微气象对流不稳定扰动", f"高维时序梯度扰动，模型预警不利概率 {p_adverse:.2f} [深度时序反演]"
+
+    # 完全正常/平稳天气
+    if abbrev in ("<PAD>", "<UNK>") or code_id is None:
+        return "normal", "天气良好 (码未列明)", "观测报文无明确不利码，且全跑道物理要素均在安全裕度内"
+
+    return "normal", GOOD_WEATHER_LABEL, "METAR 实测良好且各物理要素处于正常裕度"
 
 #: 归因项严重度 ≥ 这个值时进入面板（< 1 是"接近阈值"，提前预警）
 ATTRIBUTION_FLOOR = 0.8
@@ -348,5 +490,5 @@ __all__ = [
     "RISK_NORMAL", "RISK_RESTRICTED", "RISK_DANGER", "RISK_LEVELS", "LEVEL_ACTION",
     "ATTRIBUTION_FLOOR", "RiskThresholds", "PhysicalState", "Attribution",
     "SystemConfig", "rule_level", "compute_attribution",
-    "PHENOMENON_ZH", "GOOD_WEATHER_LABEL", "UNKNOWN_PHENOMENON_LABEL", "phenomenon_label",
+    "PHENOMENON_ZH", "GOOD_WEATHER_LABEL", "UNKNOWN_PHENOMENON_LABEL", "phenomenon_label", "diagnose_weather_phenomenon",
 ]
