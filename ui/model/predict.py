@@ -131,7 +131,11 @@ class TorchPredictor:
             self.fc_model = self.risk_model
             self.is_multitask_unified = hasattr(self.risk_model, "multitask_forward")
         else:
-            self.fc_model = UnifiedSeries2Vec(self._fc_cfg, num_classes=2)
+            # The standalone forecast checkpoint uses the original dashboard architecture.
+            ForecastModel = UnifiedSeries2Vec
+            if os.path.basename(forecast_checkpoint) == "forecast_legacy.pth":
+                from .airfm.unified_model import UnifiedSeries2Vec as ForecastModel
+            self.fc_model = ForecastModel(self._fc_cfg, num_classes=2)
             self.fc_model.load_state_dict(self.fc_payload["model_state_dict"])
             self.fc_model.to(self.device).eval()
             self.is_multitask_unified = False

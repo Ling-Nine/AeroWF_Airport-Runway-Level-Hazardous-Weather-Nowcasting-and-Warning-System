@@ -14,6 +14,8 @@
 from __future__ import annotations
 
 import math
+import json
+from pathlib import Path
 from dataclasses import asdict, dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -65,12 +67,15 @@ class RunwayEndEvaluation:
         return asdict(self)
 
 
-AIRPORT_NOMINAL_CAPACITY: Dict[str, int] = {
-    "ZBAA": 85,    # 首都机场标称每小时设计容量 (3条跑道)
-    "ZBAD": 110,   # 大兴机场标称每小时设计容量 (4条跑道)
-    "ZSPD": 105,   # 浦东机场标称每小时设计容量 (4条跑道)
-    "ZSSS": 60,    # 虹桥机场标称每小时设计容量 (2条跑道)
-}
+with (Path(__file__).resolve().parents[2] / "configs" / "capacity.json").open(encoding="utf-8") as _handle:
+    _capacity_config = json.load(_handle)
+AIRPORT_NOMINAL_CAPACITY: Dict[str, int] = _capacity_config["nominal_hourly"]
+RESTRICTED_CAPACITY_FACTOR = float(_capacity_config["restricted_factor"])
+if not 0.0 < RESTRICTED_CAPACITY_FACTOR < 1.0:
+    raise ValueError("capacity restricted_factor must be between 0 and 1")
+if any(isinstance(v, bool) or not isinstance(v, int) or v <= 0
+       for v in AIRPORT_NOMINAL_CAPACITY.values()):
+    raise ValueError("capacity nominal_hourly must contain positive integers")
 
 PAIRED_ALTERNATES: Dict[str, Tuple[str, str, float]] = {
     "ZBAA": ("ZBAD", "北京大兴国际机场", 67.0),
@@ -82,14 +87,16 @@ PAIRED_ALTERNATES: Dict[str, Tuple[str, str, float]] = {
 
 @dataclass
 class RunwayCapacityEstimate:
-    """跑道实时综合通行能力评估 (Runway Acceptance Rate, RAR)。"""
+    """基于风况和示例参数的容量估算，非核定机场容量。"""
 
-    nominal_hourly: int                              # 机场标称设计通行容量 (架次/小时)
-    effective_hourly: int                            # 当前气象受限下的实时通行容量 (架次/小时)
-    capacity_ratio: float                            # 容量保留比例 (0.0~1.0)
-    status_zh: str                                   # "容量充裕" | "中度缩减" | "严重受限" | "容量归零"
+    nominal_hourly: Optional[int]                    # 示例容量基准 (架次/小时)
+    effective_hourly: Optional[int]                  # 风况折算估计 (架次/小时)
+    capacity_ratio: Optional[float]                  # 容量保留比例，缺数据时为 None
+    status_zh: str
     usable_runways: List[str] = field(default_factory=list) # 当前具备安全起降条件的跑道
     note: str = ""
+    status_level: str = "unknown"
+    parameter_source: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -238,7 +245,7 @@ def evaluate_runway_end(
         score -= 20.0
         status = "RESTRICTED"
         status_zh = "侧风受限"
-        reason = f"侧风超标 ({crosswind:.1f} m/s >= {restricted_ms:.1f} m/s)，需减小放行间隔"
+        reason = f"侧风达到受限阈值 ({crosswind:.1f} m/s >= {restricted_ms:.1f} m/s)，需评估运行限制"
     elif score >= 60.0:
         status = "OPTIMAL"
         status_zh = "最佳推荐"
@@ -271,12 +278,20 @@ def evaluate_runway_end(
 
 
 def estimate_runway_capacity(airport: str, evaluations: List[RunwayEndEvaluation]) -> RunwayCapacityEstimate:
-    """计算跑道小时综合通行能力 (RAR)。"""
+    """按物理跑道最佳端的风况系数，折算示例小时容量。"""
     strip_status: Dict[int, List[RunwayEndEvaluation]] = {}
     for e in evaluations:
         strip_status.setdefault(e.strip_index, []).append(e)
 
-    total_strips = max(len(strip_status), 1)
+    total_strips = len(strip_status)
+    nominal = AIRPORT_NOMINAL_CAPACITY.get(airport)
+    source = _capacity_config["source"]
+    if not total_strips or nominal is None:
+        return RunwayCapacityEstimate(
+            nominal_hourly=nominal, effective_hourly=None, capacity_ratio=None,
+            status_zh="数据不足", status_level="unknown", parameter_source=source,
+            note="缺少有效跑道评估或机场容量基准，暂不估算。",
+        )
     usable_names = []
     strip_factors = []
 
@@ -286,28 +301,36 @@ def estimate_runway_capacity(airport: str, evaluations: List[RunwayEndEvaluation
         if best_end.status == "PROHIBITED":
             strip_factors.append(0.0)
         elif best_end.status == "RESTRICTED":
-            strip_factors.append(0.45)
+            strip_factors.append(RESTRICTED_CAPACITY_FACTOR)
             usable_names.append(f"{best_end.designator}(降级)")
         else:
             strip_factors.append(1.0)
             usable_names.append(best_end.designator)
 
-    nominal = AIRPORT_NOMINAL_CAPACITY.get(airport, total_strips * 28)
     effective_ratio = float(sum(strip_factors)) / float(total_strips)
     effective = int(round(nominal * effective_ratio))
     
     if effective_ratio >= 0.85:
-        status_zh = "容量充裕 (常态放行)"
-        note = "所有跑道气象条件良好，机场维持最高设计通行能力。"
+        status_zh = "风况影响较小"
+        status_level = "normal"
     elif effective_ratio >= 0.50:
-        status_zh = "中度缩减 (拉大进近间隔)"
-        note = "部分跑道受侧风影响降级，雷达引导间隔拉大至 1.5 倍。"
-    elif effective_ratio >= 0.20:
-        status_zh = "严重受限 (建议部分调时)"
-        note = "仅剩单跑道勉强可用，每小时接收架次严重受抑，建议调减进港流量。"
+        status_zh = "中度缩减"
+        status_level = "moderate"
+    elif effective_ratio > 0:
+        status_zh = "严重受限"
+        status_level = "severe"
     else:
-        status_zh = "容量归零 (启动备降预案)"
-        note = "全部跑道越限停用，建议立即停止本场起降，启动大面积航班备降。"
+        status_zh = "风况估算为零"
+        status_level = "zero"
+    normal_count = sum(f == 1.0 for f in strip_factors)
+    restricted_count = sum(0.0 < f < 1.0 for f in strip_factors)
+    prohibited_count = sum(f == 0.0 for f in strip_factors)
+    note = (
+        f"共 {total_strips} 条物理跑道：风况可用 {normal_count} 条、受限 {restricted_count} 条、"
+        f"风况越限 {prohibited_count} 条。每条取评分最高的方向，系数为 1 / "
+        f"{RESTRICTED_CAPACITY_FACTOR:g} / 0，等权平均后乘容量基准。"
+        "仅考虑风况，未计入能见度、云底高、机型、运行组合和实际进近间隔。"
+    )
 
     return RunwayCapacityEstimate(
         nominal_hourly=nominal,
@@ -316,6 +339,8 @@ def estimate_runway_capacity(airport: str, evaluations: List[RunwayEndEvaluation
         status_zh=status_zh,
         usable_runways=usable_names,
         note=note,
+        status_level=status_level,
+        parameter_source=source,
     )
 
 
@@ -330,7 +355,8 @@ def derive_diversion_advisory(
 
     is_degraded = (
         now_dec.operational_mode in ("SEVERE_SUSPEND", "SINGLE_RUNWAY_OPS")
-        or (now_dec.capacity is not None and now_dec.capacity.capacity_ratio < 0.6)
+        or (now_dec.capacity is not None and now_dec.capacity.capacity_ratio is not None
+            and now_dec.capacity.capacity_ratio < 0.6)
     )
 
     if not is_degraded:

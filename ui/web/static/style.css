@@ -666,6 +666,13 @@ html, body {
   gap: 6px;
   font-size: 11px;
 }
+.cap-note {
+  margin-top: 6px;
+  font-size: 10px;
+  line-height: 1.5;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
 .cap-usable-val {
   font-family: var(--mono);
   font-weight: 600;
@@ -1141,8 +1148,8 @@ html, body {
 #timeline svg { display: block; width: 100%; }
 
 #series { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
-.series-box { background: var(--panel-2); border: 1px solid var(--line); border-radius: 5px; padding: 4px 6px 2px; }
-.series-title { font-size: 10px; color: var(--muted); display: flex; justify-content: space-between; }
+.series-box { min-width: 0; background: var(--panel-2); border: 1px solid var(--line); border-radius: 5px; padding: 10px 10px 4px; }
+.series-title { font-size: 11px; color: var(--text); display: flex; justify-content: space-between; margin-bottom: 6px; }
 .series-box svg { display: block; width: 100%; }
 
 /* 现代时延微卡片 (Linear / Apple 风格) */
