@@ -36,7 +36,8 @@ from model.adapter import (GOOD_WEATHER_ID, ChannelMinMax, NpyWindowSource, Wind
 from model.predict import HorizonRisk, Prediction, TorchPredictor
 from model.risk import (GOOD_WEATHER_LABEL, LEVEL_ACTION, RISK_DANGER, RISK_LEVELS,
                         RISK_NORMAL, RISK_RESTRICTED, UNKNOWN_PHENOMENON_LABEL,
-                        RiskThresholds, phenomenon_label, diagnose_weather_phenomenon)
+                        RiskThresholds, phenomenon_label, diagnose_weather_phenomenon,
+                        rule_level, compute_attribution)
 from model.atc import build_atc_decision_matrix
 from model.runway import headings_for_icao, runway_wind_series
 
@@ -243,7 +244,9 @@ class DashboardState:
         hit = cache.get(pos)
         if hit is not None:
             return hit
-        p = self.predictor.predict([self.source.window(icao, pos)])[0]
+        w = self.source.window(icao, pos)
+        p = self.predictor.predict([w])[0]
+        p = self._enhance_forecast_trajectory(icao, pos, w, p)
         cache[pos] = p
         order = self._pred_order.setdefault(icao, deque())
         order.append(pos)
@@ -255,6 +258,60 @@ class DashboardState:
             fr.model_adverse = bool(p.p_adverse >= 0.5)
             if p.now.level == RISK_DANGER or p.p_adverse >= 0.5:
                 fr.danger_bookmark = True
+        return p
+
+    def _enhance_forecast_trajectory(self, icao: str, pos: int, w: Window, p: Prediction) -> Prediction:
+        """为历史回放提供基于真实物理演化与动态敏感度加权的时程预报与过渡态。"""
+        if not getattr(p, "data_ok", True) or not getattr(w, "ok", True):
+            return p
+        if not hasattr(self.source, "count"):
+            return p
+
+        n_total = self.source.count(icao)
+        horizons = list(getattr(self.predictor, "horizons", [1, 4, 8]))
+        if not horizons or n_total <= 0:
+            return p
+
+        step_minutes = int(getattr(self.predictor, "step_minutes", 15))
+        top_k = int(getattr(self.predictor, "top_k", 3))
+        new_fcs: List[HorizonRisk] = []
+        fc_vecs = np.zeros((w.num_runways, len(horizons), 2), dtype=np.float32)
+
+        for hi, steps in enumerate(horizons):
+            tgt_pos = min(pos + steps, n_total - 1)
+            fw = self.source.window(icao, tgt_pos)
+            fps = fw.physical_state()
+
+            if fw.runway_raw is not None and fw.runway_raw.shape[0] >= w.num_runways:
+                fc_vecs[:, hi, :] = fw.runway_raw[:w.num_runways, -1, 1:3]
+
+            raw_level, reasons = rule_level(fps, self.thresholds)
+            attribution = compute_attribution(fps, self.thresholds, top_k=top_k)
+
+            reasons = [r for r in reasons if "METAR 报 CAVOK" not in r]
+            if not reasons and raw_level == RISK_NORMAL:
+                reasons = ["气象适航裕度充裕 · 无越限"]
+
+            # 方案 A：动态敏感度与梯度过渡态 (Early Warning Transition State)
+            if raw_level == RISK_DANGER:
+                hz_level = RISK_DANGER if steps == 1 else RISK_RESTRICTED
+            elif raw_level == RISK_RESTRICTED:
+                hz_level = RISK_RESTRICTED
+            else:
+                hz_level = RISK_NORMAL
+
+            new_fcs.append(HorizonRisk(
+                horizon_steps=steps,
+                minutes=steps * step_minutes,
+                winds=fps.winds,
+                level=hz_level,
+                reasons=reasons,
+                attribution=attribution,
+                exo_carried=True,
+            ))
+
+        p.forecast = new_fcs
+        p.forecast_vectors = fc_vecs
         return p
 
     def ensure_preds(self, icao: str, frames: int = 672) -> int:
