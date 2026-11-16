@@ -64,14 +64,6 @@
     </div>
   </header>
 
-  <!-- ② 航空数字孪生大屏多视图导览 (Linear/Apple 现代分段导航) -->
-  <nav id="view-tabs" class="view-tabs">
-    <button class="vtab active" data-view="twin">
-      <span class="vtab-icon">✈️</span>
-      <span class="vtab-label">全屏综合态势 (All-in-One Dashboard)</span>
-    </button>
-  </nav>
-
     <main id="grid">
 
     <!-- 左列：ATC 空管智能决策 + 运行风险判定 -->
@@ -143,19 +135,6 @@
         </div>
       </section>
 
-      <!-- ① 运行风险判定 -->
-      <section class="panel panel-decision" id="panel-decision">
-        <h2>① 运行风险与限制</h2>
-
-        <div id="risk-card" class="risk-card">
-          <div class="risk-icon" id="risk-icon">●</div>
-          <div class="risk-body">
-            <div class="risk-name" id="risk-name">—</div>
-          </div>
-        </div>
-
-
-      </section>
     </aside>
 
     <!-- 中列：AeroTwin 跑道空间态势雷达 (数字孪生) + 跑道风况与阈值 -->
@@ -182,6 +161,20 @@
     <!-- 右列：触发变量归因 + METAR 实况物理量与时延 -->
     <aside class="col-right">
       <!-- ③ 触发变量 -->
+
+      <!-- 运行风险判定 -->
+      <section class="panel panel-decision" id="panel-decision">
+        <h2>运行风险与限制</h2>
+
+        <div id="risk-card" class="risk-card">
+          <div class="risk-icon" id="risk-icon">●</div>
+          <div class="risk-body">
+            <div class="risk-name" id="risk-name">—</div>
+          </div>
+        </div>
+
+
+      </section>
 
       <!-- METAR 物理量与推理时延 -->
       <section class="panel panel-telemetry">
