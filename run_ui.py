@@ -33,7 +33,7 @@ def main(argv=None):
     # 若未指定各参数，自动补齐为根目录规范路径
     default_map = {
         "--checkpoint": os.path.join(ROOT_DIR, "weights", "risk.pth"),
-        "--forecast-checkpoint": os.path.join(ROOT_DIR, "weights", "forecast.pth"),
+        "--forecast-checkpoint": os.path.join(ROOT_DIR, "weights", "forecast_legacy.pth"),
         "--bounds": os.path.join(ROOT_DIR, "weights", "bounds.json"),
         "--thresholds": os.path.join(ROOT_DIR, "configs", "thresholds.json"),
         "--runways": os.path.join(ROOT_DIR, "configs", "runways.json"),

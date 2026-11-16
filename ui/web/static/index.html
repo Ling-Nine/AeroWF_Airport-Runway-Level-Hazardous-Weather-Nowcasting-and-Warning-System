@@ -61,7 +61,6 @@
         <button class="btn" id="mode-live" title="实时流：观测攒帧 → 真实推理 → 推送">实时</button>
       </span>
       <button class="btn" id="btn-bookmark" title="跳到下一个关注帧 (D)">▲ 关注帧 D</button>
-      <button class="btn" id="btn-drawer" title="方法示意（按论文 Figure 1 重画，随本帧现算）">◫ 方法示意</button>
     </div>
   </header>
 
@@ -70,16 +69,6 @@
     <button class="vtab active" data-view="twin">
       <span class="vtab-icon">✈️</span>
       <span class="vtab-label">全屏综合态势 (All-in-One Dashboard)</span>
-    </button>
-    <button class="vtab" data-view="forecast">
-      <span class="vtab-icon">📈</span>
-      <span class="vtab-label">跑道风场演化 (Multi-Horizon Forecast)</span>
-      <span class="vtab-sub">T+15m ~ T+120m</span>
-    </button>
-    <button class="vtab" data-view="attribution">
-      <span class="vtab-icon">🧭</span>
-      <span class="vtab-label">物理归因诊断 (Attribution & METAR)</span>
-      <span class="vtab-sub">物理归因</span>
     </button>
   </nav>
 
@@ -90,8 +79,7 @@
       <!-- ⚡ 空管跑道分配决策面板 -->
       <section class="panel panel-atc" id="panel-atc">
         <div class="panel-header">
-          <h2>⚡ 空管跑道决策矩阵 <span class="src src-model">ATC AI决策</span></h2>
-          <span class="mode-badge" id="atc-mode-badge">常态独立平行运行</span>
+          <h2>⚡ 空管跑道决策矩阵</h2>
         </div>
 
         <!-- 跑道大换向预警条 (默认隐藏) -->
@@ -126,8 +114,8 @@
         <!-- 跑道实时通行能力 (RAR) -->
         <div class="atc-capacity-card" id="atc-capacity-card">
           <div class="cap-header">
-            <span class="cap-label">跑道综合通行能力 (RAR)</span>
-            <span class="cap-badge" id="atc-cap-badge">容量充裕</span>
+            <span class="cap-label">风况容量估算</span>
+            <span class="cap-badge" id="atc-cap-badge">待评估</span>
           </div>
           <div class="cap-metric-row">
             <div class="cap-numbers">
@@ -136,79 +124,37 @@
               <span class="cap-nom" id="atc-cap-nom">—</span>
               <span class="cap-unit">架次/h</span>
             </div>
-            <div class="cap-ratio" id="atc-cap-ratio">100%</div>
+            <div class="cap-ratio" id="atc-cap-ratio">—</div>
           </div>
           <div class="cap-bar-track">
-            <div class="cap-bar-fill" id="atc-cap-bar" style="width: 100%;"></div>
-          </div>
-          <div class="cap-usable-row">
-            <span class="dim">具备起降条件跑道:</span>
-            <span class="cap-usable-val" id="atc-cap-usable">—</span>
+            <div class="cap-bar-fill" id="atc-cap-bar" style="width: 0%;"></div>
           </div>
         </div>
 
-        <!-- 协同备降与盘旋推演 (Holding vs Diversion) -->
-        <div class="atc-diversion-card" id="atc-diversion-card">
-          <div class="div-header">
-            <span class="div-label">协同备降与等待推演</span>
-            <span class="div-action-badge" id="atc-div-action">常态放行</span>
-          </div>
-          <div class="div-hub-row">
-            <span class="div-hub-icon">✈️</span>
-            <span class="div-hub-text" id="atc-div-hub">—</span>
-          </div>
-          <div class="div-trend-row" id="atc-div-trend-row">
-            <span class="div-trend-text" id="atc-div-trend">—</span>
-          </div>
-        </div>
 
         <div class="block">
           <div class="block-title">空管简要指令</div>
           <div id="atc-summary" class="atc-summary-text">—</div>
         </div>
+
+        <div class="block">
+          <div class="block-title">双向跑道端适航评分排名</div>
+          <div id="atc-eval-list" class="atc-eval-list"></div>
+        </div>
       </section>
 
       <!-- ① 运行风险判定 -->
       <section class="panel panel-decision" id="panel-decision">
-        <h2>① 运行风险与限制 <span class="src src-rule">规则口径</span></h2>
+        <h2>① 运行风险与限制</h2>
 
         <div id="risk-card" class="risk-card">
           <div class="risk-icon" id="risk-icon">●</div>
           <div class="risk-body">
             <div class="risk-name" id="risk-name">—</div>
-            <div class="risk-sub"><span id="risk-source">—</span></div>
           </div>
         </div>
 
-        <div class="block">
-          <div class="block-title">触发原因</div>
-          <div id="rule-reasons" class="reasons"></div>
-        </div>
 
-        <div class="block">
-          <div class="block-title">
-            运行限制 与 天气现象
-            <span class="src src-rule">规则</span><span class="src src-phys">METAR</span>
-          </div>
-          <div id="dual">
-            <div class="dual-cell">
-              <div class="dual-head">是否越过运行限制</div>
-              <div class="dual-val" id="dual-rule">—</div>
-              <div class="dual-note">物理阈值 · 侧风/风速/能见度/云高</div>
-            </div>
-            <div class="dual-cell" id="cell-phenomenon">
-              <div class="dual-head">天气现象</div>
-              <div class="dual-val" id="dual-phenomenon">—</div>
-              <div class="dual-note" id="dual-phenomenon-note">—</div>
-            </div>
-          </div>
-          <div id="verdict" class="verdict">—</div>
-        </div>
-
-        <div class="block">
-          <div class="block-title">建议动作</div>
-          <div id="action" class="action">—</div>
-        </div>
       </section>
     </aside>
 
@@ -217,12 +163,7 @@
       <!-- 🌐 AeroTwin 机场跑道空间气动雷达 -->
       <div class="panel panel-radar" id="panel-radar">
         <div class="radar-top">
-          <h2>🌐 机场跑道空间气动雷达 <span class="src src-phys">AeroTwin矢量孪生</span></h2>
-          <div class="radar-hud-stats">
-            <span class="hud-pill" id="hud-wind">风场: — m/s</span>
-            <span class="hud-pill" id="hud-dir">风向: —°</span>
-            <span class="hud-pill" id="hud-cross">侧风: — m/s</span>
-          </div>
+          <h2>🌐 机场跑道空间气动雷达</h2>
         </div>
         <div class="radar-canvas-container" id="radar-canvas-wrap">
           <canvas id="runway-radar-canvas" width="680" height="320"></canvas>
@@ -231,59 +172,27 @@
 
       <!-- ② 跑道风况与阈值（此刻 + 预报） -->
       <div class="panel panel-runways" id="panel-runways">
-        <h2>② 跑道风况与时程预报
-          <span class="src src-phys">物理计算</span>
-          <span class="src src-model">风场预报</span>
-          <span class="hint">点跑道行过滤右侧归因</span>
-        </h2>
+        <h2>② 跑道风况与时程预报</h2>
 
-        <div id="forecast-skill" class="skill-line"></div>
         <div id="runways"></div>
-        <div id="forecast-reasons"></div>
 
-        <div class="block" id="cb-chart-block">
-          <div class="block-title">跑道侧风分量与适航阈值</div>
-          <div id="cb-chart"></div>
-        </div>
       </div>
     </section>
 
-    <!-- 右列：跑道端适航评分排名 + 触发变量归因 + METAR 实况物理量与时延 -->
+    <!-- 右列：触发变量归因 + METAR 实况物理量与时延 -->
     <aside class="col-right">
-      <!-- 跑道端适航评分排名 (从左侧移至右侧，实现左右两列高度均衡对称) -->
-      <section class="panel panel-eval" id="panel-eval">
-        <div class="panel-header">
-          <h2>跑道端适航评分排名 <span class="src src-model">气动适航</span></h2>
-          <span class="hint" style="font-size:11px;color:var(--muted)">顺风严控 · 侧风规避</span>
-        </div>
-        <div id="atc-eval-list" class="atc-eval-list"></div>
-      </section>
-
       <!-- ③ 触发变量 -->
-      <section class="panel panel-attribution" id="panel-attribution">
-        <h2>③ 触发变量归因 <span class="src src-phys">物理归因</span></h2>
-        <div id="filter-hint" class="filter-hint" hidden></div>
-        <div id="attribution"></div>
-        <div class="block">
-          <div class="legend">
-            <span><i class="sw" style="background:var(--model)"></i>模型</span>
-            <span><i class="sw" style="background:var(--phys)"></i>物理</span>
-            <span><i class="sw" style="background:var(--rule)"></i>规则</span>
-            <span><i class="sw" style="background:var(--muted)"></i>常量</span>
-          </div>
-        </div>
-      </section>
 
       <!-- METAR 物理量与推理时延 -->
       <section class="panel panel-telemetry">
-        <h2>METAR 气象与时延 <span class="src src-phys">实况</span></h2>
+        <h2>METAR 气象与时延</h2>
         <div class="block" style="margin-top:0;">
-          <div class="block-title">METAR <span class="src src-phys">物理量</span></div>
+          <div class="block-title">METAR</div>
           <div id="weather" class="kv"></div>
         </div>
 
         <div class="block">
-          <div class="block-title">推理时延 <span class="src src-model">模型输出</span></div>
+          <div class="block-title">推理时延</div>
           <div id="latency" class="latency">—</div>
         </div>
       </section>
@@ -299,26 +208,18 @@
           <span class="chevron-icon" id="tl-chevron">▼</span>
         </button>
         <span class="tl-title">④ 风险时程与 24h 连续观测</span>
-        <span class="src src-rule">规则判定</span>
-        <span class="src src-model">气动风场</span>
-        <span class="tl-summary-badge" id="tl-summary-badge">96 帧连续观测 · 15min 步长</span>
       </div>
-      <span class="tl-legend">
-        <i class="sw" style="background:var(--normal)"></i>正常
-        <i class="sw" style="background:var(--restricted)"></i>受限
-        <i class="sw" style="background:var(--danger)"></i>危险
-        <i class="sw" style="background:var(--metar-ok)"></i>天气良好
-        <i class="sw" style="background:var(--metar-bad)"></i>有现象/不明
-        <i class="sw hatch"></i>采样间断
-      </span>
       <span class="tl-right">
         <span id="replay-controls">
+          <select class="btn" id="btn-speed" title="回放速度" aria-label="回放速度">
+            <option value="0.5">0.5×</option>
+            <option value="1" selected>1.0×</option>
+            <option value="2">2.0×</option>
+            <option value="4">4.0×</option>
+          </select>
           <button class="btn" id="btn-play" title="播放/暂停 (Space)">▶ 播放</button>
-          <button class="btn" id="btn-speed" title="速度 (1/2/3)">1.0×</button>
         </span>
         <span id="live-controls" hidden>
-          <button class="btn" id="btn-live-pause" title="暂停推送">❚❚ 暂停</button>
-          <button class="btn" id="btn-live-reset" title="从当前机场首帧重新开始">⟲ 重放</button>
           <select class="btn" id="live-rate" title="每条观测的到达间隔">
             <option value="900">1:1 真实（15 min/条）</option>
             <option value="60">压缩 15×（1 min/条）</option>
@@ -326,141 +227,19 @@
             <option value="3">压缩 300×（3 s/条）</option>
             <option value="0.6">压缩 1500×（0.6 s/条）</option>
           </select>
+          <button class="btn" id="btn-live-pause" title="暂停推送">❚❚ 暂停</button>
+          <button class="btn" id="btn-live-reset" title="从当前机场首帧重新开始">⟲ 重放</button>
         </span>
-        <span class="dim" id="tl-hint">Space 播放 · D 关注帧 · A 切机场</span>
       </span>
     </div>
-    <div id="live-info" hidden></div>
     <div class="tl-collapse-body" id="tl-collapse-body">
       <div id="timeline"></div>
       <div id="series"></div>
     </div>
   </section>
 
-  <footer id="footer"></footer>
 </div>
 
-<aside id="drawer" hidden>
-  <div class="drawer-head">
-    <span>方法示意</span>
-    <button class="btn" id="btn-drawer-close">关闭 Esc</button>
-  </div>
-
-  <!-- 本面板按 AeroWF 论文 Figure 1 的两张分图**重画**，但每个数字都由本帧真实数据
-       现算（波形与频谱取自 history.series 的 96 个时间步；SoftDTW 与频谱 L1 距离
-       在浏览器里当场算）。所以它随切帧一起变，不是贴图。 -->
-  <div id="method-root">
-    <p class="m-intro">
-      下面两张图对应论文 Figure 1 的两个论点，但<b>数值全部来自当前帧</b>：
-      左半是论文提出的做法，右半是传统做法的对照。
-    </p>
-
-    <!-- ========== 图 1：训练目标与自然流形错位 ========== -->
-    <div class="m-fig">
-      <div class="m-fig-title">
-        <b>表示-流形错位</b>
-        <span class="dim">同一段 24 小时观测，两种对齐方式</span>
-      </div>
-
-      <!-- 传统路线：只按标签强制相似 -->
-      <div class="m-lane m-lane-bad">
-        <span class="m-lane-tag">传统</span>
-        <span class="m-pill m-pill-bad">Label-based<br>Contrastive Learning</span>
-        <span class="m-arrow">→</span>
-        <span class="m-pill m-pill-bad">Contrast Loss<br>Mandatory similarity</span>
-        <span class="m-arrow">→</span>
-        <span class="m-verdict m-verdict-bad">✗ 丢掉物理差别</span>
-      </div>
-
-      <!-- AeroWF 路线 A：时域形状对齐 -->
-      <div class="m-card">
-        <div class="m-card-head">
-          <span class="m-card-name">时域形状对齐</span>
-          <span class="m-cap">SoftDTW Shape Matching</span>
-          <span class="m-val"><b id="m-dtw-skill">&mdash;</b><span class="dim" id="m-dtw-label">vs 同机场 12 h 前</span></span>
-        </div>
-        <svg class="m-svg" viewBox="0 0 500 86" preserveAspectRatio="none" aria-label="两条真实风速波形及其 SoftDTW 距离">
-          <line class="m-axis" x1="0" y1="43" x2="500" y2="43"/>
-          <g id="m-fills"></g>
-          <g id="m-t-tgt">
-            <path id="m-t-tgt-l" class="m-line m-line-tgt"/>
-            <path id="m-t-tgt-r" class="m-line m-line-tgt"/>
-          </g>
-          <g id="m-t-his">
-            <path id="m-t-his-l" class="m-line m-line-his"/>
-            <path id="m-t-his-r" class="m-line m-line-his"/>
-          </g>
-          <text class="m-tag m-tag-tgt" x="4" y="12">本帧 96 步</text>
-          <text class="m-tag m-tag-his" x="4" y="24">历史同类帧</text>
-          <text class="m-tag-fill" id="m-fill-note" x="497" y="12" text-anchor="end"></text>
-          <text class="m-axis-lb" x="497" y="84" text-anchor="end">← 24 h →</text>
-        </svg>
-      </div>
-
-      <!-- AeroWF 路线 B：频域谱匹配 -->
-      <div class="m-card">
-        <div class="m-card-head">
-          <span class="m-card-name">频域谱匹配</span>
-          <span class="m-cap">FFT Spectrum Matching</span>
-          <span class="m-val"><b id="m-spec-l1">&mdash;</b><span class="dim">L1 距离</span></span>
-        </div>
-        <svg class="m-svg" viewBox="0 0 500 70" preserveAspectRatio="none" aria-label="两条真实风速幅度谱及其 L1 距离">
-          <path id="m-s-tgt" class="m-area m-area-tgt"/>
-          <path id="m-s-his" class="m-area m-area-his"/>
-          <text class="m-tag m-tag-tgt" x="4" y="12">本帧谱</text>
-          <text class="m-tag m-tag-his" x="4" y="24">历史帧谱</text>
-          <text class="m-axis-lb" x="497" y="68" text-anchor="end">频率 →（0 到 奈奎斯特）</text>
-        </svg>
-      </div>
-
-      <div class="m-concl">
-        <span class="m-arrow">→</span>
-        <span class="m-pill m-pill-good">Geometric Alignment</span>
-        <span class="dim">距离小 = 两条序列在<b>形状</b>与<b>频谱</b>上都接近，与它们的标签无关</span>
-      </div>
-    </div>
-
-    <!-- ========== 图 2：Uniform Shape ========== -->
-    <div class="m-fig">
-      <div class="m-fig-title">
-        <b>统一形状</b>
-        <span class="dim">变基数跑道 → 同一形状的机场级表示</span>
-      </div>
-
-      <div class="m-shape-row">
-        <div class="m-shape-box" id="m-shape-a">
-          <div class="m-shape-name">当前机场 <b id="m-shape-icao">—</b></div>
-          <svg class="m-svg m-svg-shape" viewBox="0 0 130 78" aria-label="当前机场的有效节点与补零槽位">
-            <g id="m-nodes-a"></g>
-          </svg>
-          <div class="m-shape-lb dim"><b id="m-shape-real">—</b> 条真实跑道</div>
-        </div>
-
-        <span class="m-arrow">+</span>
-
-        <div class="m-shape-box" id="m-shape-b">
-          <div class="m-shape-name">统一张量 <b>N_max = 4</b></div>
-          <svg class="m-svg m-svg-shape" viewBox="0 0 130 78" aria-label="补齐到 N_max 后的统一形状">
-            <g id="m-nodes-b"></g>
-          </svg>
-          <div class="m-shape-lb dim">实心＝有效　空心＝padding</div>
-        </div>
-      </div>
-
-      <p class="m-note">
-        聚合时做<b>掩码归一化</b>：空心槽位既不进分子也不进分母。
-        所以 2 / 3 / 4 条跑道的机场输出的表示<b>形状完全相同</b>，
-        这也是本系统能一句话切换四个机场、且 padding 填任何值都不影响结果的原因。
-      </p>
-    </div>
-
-    <div class="m-foot dim">
-      <span id="m-source">—</span><br>
-      图式取自 AeroWF（KDD '26, DOI 10.1145/3770855.3817822）Figure 1；
-      数值为本服务对当前帧现算，未使用论文中的示例数值。
-    </div>
-  </div>
-</aside>
 
 <div id="tooltip" hidden></div>
 <div id="toast" hidden></div>

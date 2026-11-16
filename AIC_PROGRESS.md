@@ -290,15 +290,3 @@
   * 将导航栏收敛统一为现代分段胶囊控制（Segmented Control）：`🌐 全屏综合态势 (All-in-One)`、`📈 跑道风场演化 (Multi-Horizon Forecast)`、`🧭 物理归因诊断 (Attribution & METAR)`，彻底消除重复标签与廉价感；
   * 全局引入柔和背景毛玻璃微光（`backdrop-filter: blur(20px)`）、细腻 1px 边框与平滑微交互，大幅提升大屏可视化质感。
 
-### 19. 危险态冗余文字剔除与大屏左右双侧对称布局重塑
-* **协同备降推演文字去冗（图一）**：
-  * 移除 [`ui/web/static/index.html`](file:///d:/AeroWF/ui/web/static/index.html) 中备降卡片内占位的冗长描述灰框（`#atc-div-reason`），彻底避免与上方的“协同备降场及航距”、“15分钟好转趋势”以及下方的“空管简要指令”发生语义三度重叠；
-  * 将详细备降推理逻辑挂载至卡片全局 Tooltip 浮层，保持主界面极端克制、专业。
-* **危险态触发原因去噪（图二）**：
-  * 在 [`ui/model/risk.py`](file:///d:/AeroWF/ui/model/risk.py) 中重构 CAVOK 注入逻辑：仅在全场无任何越限时作为正常说明展示；当出现大风/强侧风致灾越限时，**彻底禁止将 CAVOK 错误塞入触发原因**；
-  * 在 [`ui/web/static/app.js`](file:///d:/AeroWF/ui/web/static/app.js) 的 `renderDecision()` 中过滤掉 CAVOK 与无触发项字眼，精简超限数值表达（如 `超危险线`、`超受限线`），消除了多条阈值长句造成的垂直堆叠与阅读负担。
-* **跑道端适航评分右移与左右 1:1 双侧对称重塑（图三）**：
-  * 将原本挤在左侧空管面板最下方的「双向跑道端适航评分排名」（`#atc-eval-list`）整体移至右侧栏作为顶置面板（`#panel-eval`）；
-  * 调整整体大屏网格比例为 `grid-template-columns: 380px minmax(0, 1fr) 380px`；
-  * 重塑后左侧为“空管跑道决策矩阵 + 运行风险限制”（高约 540px），右侧为“跑道适航评分 + 物理量归因 + METAR时延”（高约 550px），中间为“气动雷达孪生 + 预报时程表”（高约 560px），达成近乎完美的黄金双侧对称视觉平衡。
-

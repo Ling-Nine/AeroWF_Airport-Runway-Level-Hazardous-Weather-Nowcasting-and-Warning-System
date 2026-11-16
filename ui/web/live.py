@@ -186,11 +186,18 @@ class LiveFeed:
     def start(self, icao: Optional[str] = None, rate_s: Optional[float] = None,
               from_pos: Optional[int] = None) -> Dict[str, Any]:
         with self._lock:
+            repositioned = from_pos is not None or (icao and icao != self.icao)
             if icao and icao != self.icao:
                 self.icao = icao
                 self._pos = 0
             if from_pos is not None:
                 self._pos = int(from_pos)
+            if repositioned:
+                self._last_obs_ts = None
+                self._last_window = None
+                self._last_pred = None
+                if self._live is not None:
+                    self._live.reset()
             if rate_s is not None:
                 self.rate_s = float(min(MAX_RATE_S, max(MIN_RATE_S, rate_s)))
             self._pause.clear()

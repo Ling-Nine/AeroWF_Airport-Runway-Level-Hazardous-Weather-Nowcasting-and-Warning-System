@@ -1,0 +1,10 @@
+{
+  "nominal_hourly": {
+    "ZBAA": 85,
+    "ZBAD": 110,
+    "ZSPD": 105,
+    "ZSSS": 60
+  },
+  "restricted_factor": 0.45,
+  "source": "示例容量基准与折算系数，未经实测校准，非核定运行容量"
+}

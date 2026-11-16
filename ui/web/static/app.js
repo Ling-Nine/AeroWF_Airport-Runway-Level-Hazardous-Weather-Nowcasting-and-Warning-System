@@ -151,10 +151,8 @@ async function boot() {
   }
   sel.onchange = () => selectAirport(sel.value);
 
-  $('btn-drawer').onclick = () => toggleDrawer(true);
-  $('btn-drawer-close').onclick = () => toggleDrawer(false);
   $('btn-play').onclick = () => setPlaying(!S.playing);
-  $('btn-speed').onclick = () => cycleSpeed();
+  $('btn-speed').onchange = (e) => setReplaySpeed(Number(e.target.value));
   initViewTabs();
   initCollapsibleTimeline();
   startRadarLoop();
@@ -191,7 +189,6 @@ async function boot() {
   window.addEventListener('resize', debounce(() => { renderTimeline(); renderSeries(); renderCrosswindChart(); }, 120));
   document.addEventListener('keydown', onKey);
 
-  renderFooter();
   renderMethod();
 
   // 深链：?icao=ZBAD&t=2025-07-29T00:00&span=10080&i=15196&mode=replay
@@ -467,9 +464,9 @@ function setPlaying(on) {
   }
 }
 
-function cycleSpeed() {
-  S.speed = S.speed === 0.5 ? 1 : S.speed === 1 ? 2 : S.speed === 2 ? 4 : 0.5;
-  $('btn-speed').textContent = S.speed.toFixed(1) + '×';
+function setReplaySpeed(speed) {
+  S.speed = speed;
+  $('btn-speed').value = String(speed);
   if (S.playing) setPlaying(true);
 }
 
@@ -490,7 +487,7 @@ function onKey(e) {
         selectAirport(list[k]);
         break;
       }
-      case 'Escape': if (!$('drawer').hidden) toggleDrawer(false); break;
+      case 'Escape': break;
       case 'l': case 'L': exitLive(); break;
     }
     return;
@@ -511,12 +508,11 @@ function onKey(e) {
       selectAirport(list[k]);
       break;
     }
-    case '1': S.speed = 0.5; $('btn-speed').textContent = '0.5×'; if (S.playing) setPlaying(true); break;
-    case '2': S.speed = 1;   $('btn-speed').textContent = '1.0×'; if (S.playing) setPlaying(true); break;
-    case '3': S.speed = 2;   $('btn-speed').textContent = '2.0×'; if (S.playing) setPlaying(true); break;
+    case '1': setReplaySpeed(0.5); break;
+    case '2': setReplaySpeed(1); break;
+    case '3': setReplaySpeed(2); break;
     case 'Escape':
-      if (!$('drawer').hidden) toggleDrawer(false);
-      else if (S.selectedRunway !== null) { S.selectedRunway = null; renderRunways(); renderAttribution(); }
+      if (S.selectedRunway !== null) { S.selectedRunway = null; renderRunways(); renderAttribution(); }
       break;
   }
 }
@@ -531,7 +527,12 @@ const debounce = (fn, ms) => { let t; return (...a) => { clearTimeout(t); t = se
  * 或"沿用旧数字"的错觉；等推送到达后自然被覆盖。
  */
 function enterLive(icao) {
-  if (S.mode === 'live' && S.es) return;
+  if (S.mode === 'live' && S.es) {
+    liveControl('resume').then((status) => {
+      if (status) $('btn-live-pause').textContent = '❚❚ 暂停';
+    });
+    return;
+  }
   setPlaying(false);
   const hadReplaySnap = !!S.snap;      // 先记下来：下面会清缓存
   S.mode = 'live';
@@ -544,7 +545,6 @@ function enterLive(icao) {
   $('mode-replay').classList.remove('active');
   $('live-controls').hidden = false;
   $('replay-controls').hidden = true;
-  $('live-info').hidden = false;
   $('btn-bookmark').hidden = true;
   closeLive();
 
@@ -605,7 +605,6 @@ async function exitLive() {
   $('mode-live').classList.remove('active');
   $('live-controls').hidden = true;
   $('replay-controls').hidden = false;
-  $('live-info').hidden = true;
   $('pulse').hidden = true;
   $('btn-bookmark').hidden = false;
 
@@ -651,16 +650,10 @@ function setLiveRate(rate) {
   liveControl('start', { rate_s: rate });
 }
 
-/** 实时模式的状态条：口径声明 + 缓冲/推流/计算耗时 + 滑窗证据。 */
+/** 保持速度控件与服务端实际节奏一致。 */
 function renderLiveInfo() {
-  const host = $('live-info');
-  if (!host) return;
   const st = (S.snap && S.snap.stream) || {};
   const f = S.feed || {};
-  const cm = st.compute_ms;
-  const label = f.rate_label || st.rate_label || '—';
-  const run = st.contiguous_run ?? 0;
-  const trueFlow = label.indexOf('1:1') === 0;
 
   // 下拉框对齐服务端实际节奏：否则会一直显示 HTML 里写死的那个选项，
   // 让人以为"实际在用 30 秒"，而服务端其实按另一个值在推。
@@ -673,31 +666,6 @@ function renderLiveInfo() {
     }
   }
 
-  // 可验证的滑窗证据：连续 15 分钟相邻帧数 ≥ 96 时，缓冲里的 96 步全部互不重叠
-  const slideTag = run >= 96
-    ? `<span class="live-ok">✔ 连续流 ${run} 帧，窗口全由连续观测攒成</span>`
-    : `<span class="li">连续流 <b>${run}</b> 帧</span>`;
-
-  host.innerHTML =
-    `<span class="live-tag${trueFlow ? ' true' : ''}">${trueFlow ? '1:1 真实 15 分钟节奏' : '历史回放 · 调度压缩'}</span>
-     <span class="li">观测源 <b>真实采样帧</b></span>
-     <span class="li">缓冲 <b>${st.buffered ?? 0}/${st.seq_len ?? 96}</b> 步</span>
-     ${(f.dropped ? `<span class="li" style="color:var(--danger)">⚠ 已丢帧 <b>${f.dropped}</b>` +
-       `（客户端消费过慢）</span>` : '')}
-     <span class="li">已推观测 <b>${st.steps_pushed ?? 0}</b> 条</span>
-     <span class="li">本帧推理 <b>${cm === null || cm === undefined ? '—' : cm + ' ms'}</b></span>
-     <span class="li">节奏 <b>${esc(label)}</b></span>
-     ${slideTag}`;
-
-  attachTip(host,
-    `<span class="t-src">实时流口径</span><br>` +
-    `模型每条观测走一次<b>真实推理</b>：观测 push 进 LiveStreamSource 的 96 步环形缓冲，` +
-    `攒满 96 步产出一个 Window，再经 AeroWF 得到风险等级。<br>` +
-    `节奏：<b>${esc(label)}</b>。设为 900 秒时与数据集相邻窗口的真实间隔（15 分钟）<b>完全一致</b>，` +
-    `即 1:1 真实流式节奏。<br>` +
-    `连续流 ${run} 帧：相邻帧 15 分钟相邻时，每 tick 只推入 1 条新观测，` +
-    `环形缓冲整体前移一格，窗口平滑滑动；连续 ≥ 96 帧时窗口 96 步全是互不重叠的真实观测。<br>` +
-    `<b>不插值、不编造观测</b>：所有观测都取自数据集的真实采样帧。`);
 }
 
 /** 实时模式时间轴：流到达序列（时间不连续，故按到达序号等距绘制并标出真实间隔）。 */
@@ -733,14 +701,12 @@ function renderLiveTimeline() {
   s += `<polygon points="${x(n - 1) - 7},${padT - 6} ${x(n - 1) + 7},${padT - 6} ${x(n - 1)},${padT + 2}" fill="#3B9DFF"/>`;
   s += `<text x="${x(n - 1)}" y="${H - 4}" text-anchor="middle" fill="#E6EDF3" font-size="10">${esc(cur.timestamp)}</text>`;
   s += `<text x="${padL}" y="${H - 4}" fill="#8B98A5" font-size="10">${esc(snaps[0].timestamp)}</text>`;
-  s += `<text x="${padL}" y="${padT - 10}" fill="#8B98A5" font-size="10">上排 = 运行限制　下排 = 天气现象　共 ${n} 帧（按到达顺序等距）</text>`;
   s += `</svg>`;
   host.innerHTML = s;
 
   attachTip(host.querySelector('svg'),
     `<span class="t-src">实时流时间轴</span><br>` +
     `横轴是<b>到达顺序</b>，不是等距时间 —— 因为两次观测的真实间隔并不均匀。<br>` +
-    `上排圆点 = 运行限制等级（红黄绿三档），下排 = 天气现象（浅蓝=良好 / 橙=有现象或不明）。<br>` +
     `顶栏的"观测间隔 N min"给出每次到达的真实间隔。`);
 }
 
@@ -760,10 +726,11 @@ function renderTopbar() {
   if (S.mode === 'live') {
     const st = S.snap.stream || {};
     // window-span（「窗口 … → …」小灰字）已从顶栏移除：窗口起止在时间轴上可见。
-    $('chip-frame').textContent =
-      `tick ${st.ticks ?? 0}　缓冲 ${st.buffered ?? 0}/${st.seq_len ?? 96}`;
+    $('chip-frame').hidden = true;
+    $('chip-frame').textContent = '';
     $('chip-frame').className = 'chip on';
   } else {
+    $('chip-frame').hidden = false;
     // 片段有界（全量数据每机场 27101 帧），所以除了绝对序号，也报当前片段的范围，
     // 免得把"帧 700/27101"误读成"数据只有 700 帧"。
     const seg = (S.posStart !== S.posEnd)
@@ -868,10 +835,7 @@ function renderAll(animated, hasSnap) {
   const prevLevel = S.snap && S.snap.decision ? S.snap.decision.rule.level : undefined;
   if (prevLevel !== undefined) S.lastLevel = prevLevel;
   safeRender('runways', renderRunways);
-  safeRender('skillLine', renderSkillLine);
-  safeRender('fcReasons', renderForecastReasons);
   safeRender('attribution', renderAttribution);
-  safeRender('crosswind', renderCrosswindChart);
   safeRender('timeline', () => (S.mode === 'live' ? renderLiveTimeline() : renderTimeline()));
   safeRender('series', renderSeries);
   safeRender('method', renderMethod);
@@ -959,32 +923,38 @@ function renderAtcDecision() {
   if ($('atc-summary')) $('atc-summary').textContent = now.operational_summary || '气象运行条件良好。';
 
   // 6.1 跑道实时通行能力 (RAR)
-  const cap = now.capacity;
-  if (cap) {
-    if ($('atc-cap-eff')) $('atc-cap-eff').textContent = cap.effective_hourly;
-    if ($('atc-cap-nom')) $('atc-cap-nom').textContent = cap.nominal_hourly;
-    const ratioPct = Math.round(cap.capacity_ratio * 100);
-    if ($('atc-cap-ratio')) $('atc-cap-ratio').textContent = `${ratioPct}%`;
+  const cap = now.capacity || {};
+  {
+    const hasRatio = Number.isFinite(cap.capacity_ratio);
+    const ratioPct = hasRatio ? Math.round(cap.capacity_ratio * 100) : 0;
+    const level = cap.status_level || 'unknown';
+    const color = level === 'normal' ? '#10B981' : (level === 'moderate' ? '#F59E0B' : (level === 'unknown' ? '#94A3B8' : '#EF4444'));
+    if ($('atc-cap-eff')) $('atc-cap-eff').textContent = cap.effective_hourly ?? '—';
+    if ($('atc-cap-nom')) $('atc-cap-nom').textContent = cap.nominal_hourly ?? '—';
+    if ($('atc-cap-ratio')) {
+      $('atc-cap-ratio').textContent = hasRatio ? `${ratioPct}%` : '—';
+      $('atc-cap-ratio').style.color = color;
+    }
     const bar = $('atc-cap-bar');
     if (bar) {
       bar.style.width = `${Math.min(100, Math.max(0, ratioPct))}%`;
-      bar.style.backgroundColor = ratioPct >= 80 ? '#10B981' : (ratioPct >= 50 ? '#F59E0B' : '#EF4444');
+      bar.style.backgroundColor = color;
     }
     const capBadge = $('atc-cap-badge');
     if (capBadge) {
-      capBadge.textContent = cap.status_zh.split(' ')[0] || '容量充裕';
-      capBadge.style.color = ratioPct >= 80 ? '#10B981' : (ratioPct >= 50 ? '#F59E0B' : '#EF4444');
-      capBadge.style.background = ratioPct >= 80 ? 'rgba(16, 185, 129, 0.15)' : (ratioPct >= 50 ? 'rgba(245, 158, 11, 0.15)' : 'rgba(239, 68, 68, 0.2)');
+      capBadge.textContent = cap.status_zh || '数据不足';
+      capBadge.style.color = color;
+      capBadge.style.background = `${color}26`;
     }
     if ($('atc-cap-usable')) {
-      $('atc-cap-usable').textContent = cap.usable_runways && cap.usable_runways.length > 0 ? cap.usable_runways.join(', ') : '无可用跑道';
+      $('atc-cap-usable').textContent = cap.usable_runways && cap.usable_runways.length > 0 ? cap.usable_runways.join(', ') : (hasRatio ? '无风况可用方向' : '—');
     }
+    if ($('atc-cap-note')) $('atc-cap-note').textContent = cap.note || '';
   }
 
   // 6.2 协同备降与盘旋决策推演 (Holding vs Diversion)
   const div = atc.diversion_advisory;
   if (div) {
-    const divCard = $('atc-diversion-card');
     const divAction = $('atc-div-action');
     if (divAction) {
       divAction.textContent = div.action_zh.split(' ')[0] || '常态放行';
@@ -997,8 +967,8 @@ function renderAtcDecision() {
     if ($('atc-div-trend')) {
       $('atc-div-trend').textContent = div.clearing_trend_zh;
     }
-    if (divCard) {
-      attachTip(divCard, `<span class="t-src">空管协同推演依据</span><br>${esc(div.reasoning)}<br>协同备降场：${esc(div.alternate_name_zh)} (${div.primary_alternate}) · 直线航距 ${div.alternate_distance_km.toFixed(0)} km`);
+    if ($('atc-div-reason')) {
+      $('atc-div-reason').textContent = div.reasoning;
     }
   }
 
@@ -1390,14 +1360,6 @@ function renderRunwayRadar() {
     ctx.restore();
   }
 
-  // Radar Legend in bottom-left corner
-  ctx.font = '10.5px sans-serif';
-  ctx.textAlign = 'left';
-  ctx.fillStyle = 'rgba(255, 255, 255, 0.7)';
-  ctx.fillText('● 绿色: 主降推荐 (迎风优先)', 14, h - 32);
-  ctx.fillText('● 青色: 主起推荐 · 粒子: 动态气动流场', 14, h - 18);
-  ctx.fillText('● 虚线: 跑道中线 · 锥体: 下滑进近通道', 14, h - 5);
-
   ctx.restore();
 }
 
@@ -1413,70 +1375,12 @@ function renderDecision(prevLevel) {
   $('risk-icon').textContent = levelIcon(r.level);
   $('risk-name').style.color = levelColor(r.level);
   $('risk-name').textContent = r.name;
-  $('risk-source').textContent = r.source;
 
-  attachTip(card,
-    `<span class="t-src">规则口径（物理阈值，不经过模型）</span><br>` +
-    `答的是「<b>是否越过运行限制</b>」：侧风 / 风速 / 能见度 / 云高。<br>` +
-    `全部为确定性计算 —— 换任何推理后端，这一格都不变。<br>` +
-    `阈值当前为<b>占位值</b>，上生产前须替换为机场实际运行标准。`);
-
-  // 触发原因（去重与精简展示，彻底过滤掉非致灾性的说明文本如 CAVOK）
-  const rr = $('rule-reasons');
-  rr.innerHTML = '';
-  const rawReasons = (r.reasons || []).filter((t) => !t.includes('CAVOK') && !t.includes('无触发项'));
-  const uniqueReasons = Array.from(new Set(rawReasons));
-
-  if (uniqueReasons.length === 0) {
-    const div = document.createElement('div');
-    div.className = 'dim';
-    div.textContent = '· 各项物理指标均在适航安全线内';
-    rr.appendChild(div);
-  } else {
-    uniqueReasons.forEach((t) => {
-      const div = document.createElement('div');
-      const cleanText = t
-        .replace(/≥\s*危险阈值\s*/g, '超危险线 ')
-        .replace(/≥\s*受限阈值\s*/g, '超受限线 ')
-        .replace(/<\s*危险阈值\s*/g, '低于危险线 ')
-        .replace(/<\s*受限阈值\s*/g, '低于受限线 ');
-      div.textContent = '· ' + cleanText;
-      attachTip(div, `<span class="t-src">规则口径触发原因（物理量）</span><br>${esc(t)}`);
-      rr.appendChild(div);
-    });
-  }
-
-  // 运行限制 与 天气现象：并列展示
-  $('dual-rule').textContent = r.name;
-  $('dual-rule').style.color = levelColor(r.level);
-
-  const ph = d.phenomenon || {};
-  const pv = $('dual-phenomenon');
-  pv.textContent = ph.label || '—';
-  pv.style.color = phColor(ph.state);
-  $('dual-phenomenon-note').textContent = ph.note || '';
-  attachTip($('cell-phenomenon'),
-    `<span class='t-src'>天气现象怎么来的</span><br>` +
-    `现象名由<b>双轨气象诊断引擎</b>驱动：<br>` +
-    `1. <b>METAR 报文优先</b>：实测报文含明确现象码时（如雨/雾/霾等），按民航标准词表展示；<br>` +
-    `2. <b>物理反演诊断</b>：报文为良好或未详述，但遇跑道强侧风、阵风风切变、低能见度或模型预警时，基于多传感器物理量与跑道几何反演具体危害现象。<br>` +
-    (ph.note ? `<span style='color:#38BDF8'>诊断依据</span>：${esc(ph.note)}<br>` : '') +
-    `当前模型不利概率：${num(ph.p_adverse, 3)}（动态提示线 ${num(ph.p_hint, 2)}）。`);
-
-  const v = $('verdict');
-  if (v) {
-    // 精简移除冗余说教文字，仅在需要时作极简状态展示
-    v.style.display = 'none';
-  }
-
-  $('action').textContent = d.action || '—';
 
   // METAR
   const w = d.weather;
   const kv = $('weather');
   const rows = [
-    ['天气码', w.weather_code_id, 'METAR 全球天气词表编号（21 类词表；本数据实测仅出现 <GOOD_WX>/RA/BR/HZ）'],
-    ['天空状况', w.sky_condition, 'sky_condition 类别码（本数据实测恒为 0，无信息）'],
     ['能见度', num(w.visibility_mi, 2) + ' mi', '由数据自带的 <b>exo_scaler</b> 反标准化回物理量（英里）。上限 6.21 mi = 10 km = CAVOK 标准，可交叉验证单位。'],
     ['云高', num(w.cloud_height_ft, 0) + ' ft', '反标准化时带 <b>log1p</b> 逆变换：x = expm1(z·σ+μ)。上限 10000 ft。'],
     ['阵风', w.has_gust ? '有' : '无', 'gust_speed 字段实测恒为 0，不可用；阵风信息以 has_gust 为准。<b>注意 val/test 里 has_gust 恒为 0</b>，只在 train 出现。'],
@@ -1521,9 +1425,7 @@ function renderLatency() {
       `<div class="lat-metric">` +
         `<span class="lat-val">${num(online, 1)}</span>` +
         `<span class="lat-unit">ms</span>` +
-        `<span class="lat-badge">${dev} 加速</span>` +
       `</div>` +
-      `<div class="lat-sub dim">单帧流式 P50 · P95 <b>${num(onlineP95, 1)}</b> ms</div>` +
     `</div>`;
 }
 
@@ -1637,8 +1539,8 @@ function renderRunways() {
       // 跑道方位来源说明（不需要时把这一行整行删掉即可）
       `<span class='dim'>方位取自 config/runways.json：5° 取整值，磁差按 0 处理</span>`;
     return `<div class="rw-cell${over}" data-tip="${tip}">` +
-      `<span class="rw-wd${wd}">风 <b>${num(r.wind_speed, 1)}</b></span>` +
-      `<span class="rw-cx${cw}">侧 <b>${num(r.abs_crosswind, 1)}</b>` +
+      `<span class="rw-wd${wd}">总风速 <b>${num(r.wind_speed, 1)}</b></span>` +
+      `<span class="rw-cx${cw}">侧风分量 <b>${num(r.abs_crosswind, 1)}</b>` +
       `${isNow ? '' : d(r.crosswind_delta)}</span></div>`;
   };
 
@@ -1745,6 +1647,7 @@ function renderCrosswindChart() {
 
 function renderAttribution() {
   const box = $('attribution');
+  if (!box) return;
   const hint = $('filter-hint');
   box.innerHTML = '';
 
@@ -1934,11 +1837,11 @@ function renderSeries() {
 
   host.innerHTML =
     `<div class="series-box">
-       <div class="series-title"><span>窗口内 24h 连续观测 · 最大风速 (m/s)</span><span class="dim">96 × 15 min</span></div>
+       <div class="series-title"><span>总风量 (m/s)</span></div>
        <div id="ser-wind"></div>
      </div>
      <div class="series-box">
-       <div class="series-title"><span>窗口内 24h 连续观测 · 最大侧风 (m/s)</span><span class="dim">逐跑道取最严</span></div>
+       <div class="series-title"><span>侧风分量 (m/s)</span></div>
        <div id="ser-cross"></div>
      </div>`;
 
@@ -1959,8 +1862,8 @@ function drawSeries(host, data, lines) {
   if (!data || !data.length) { host.innerHTML = '<div class="dim" style="font-size:11px">无数据</div>'; return; }
   const W = chartWidth(host);
   if (W < MIN_CHART_W) return;
-  const H = 58;
-  const padL = 26, padR = 6, padT = 6, padB = 10;
+  const H = 96;
+  const padL = 34, padR = 12, padT = 10, padB = 14;
 
   const vmax = Math.max(...data, ...lines.map((l) => l.v), 1) * 1.12;
   const n = data.length;
@@ -1968,13 +1871,20 @@ function drawSeries(host, data, lines) {
   const y = (v) => H - padB - (H - padT - padB) * clamp(v / vmax, 0, 1);
 
   let s = `<svg width="100%" height="${H}" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">`;
+  const baseline = H - padB;
+  s += `<line x1="${padL}" y1="${padT}" x2="${padL}" y2="${baseline}" stroke="#33404D" stroke-width="1"/>`;
+  s += `<line x1="${padL}" y1="${baseline}" x2="${W - padR}" y2="${baseline}" stroke="#33404D" stroke-width="1"/>`;
+  s += `<text x="${padL - 8}" y="${baseline + 3}" text-anchor="end" fill="#8B98A5" font-size="10">0</text>`;
   for (const l of lines) {
-    s += `<line x1="${padL}" y1="${y(l.v).toFixed(1)}" x2="${W - padR}" y2="${y(l.v).toFixed(1)}" stroke="${l.c}" stroke-dasharray="4 3" opacity="0.8"/>`;
-    s += `<text class="lbl" x="${padL - 3}" y="${(y(l.v) + 3).toFixed(1)}" text-anchor="end" fill="${l.c}" font-size="9">${l.v}</text>`;
+    const ly = y(l.v).toFixed(1);
+    s += `<line x1="${padL}" y1="${ly}" x2="${W - padR}" y2="${ly}" stroke="${l.c}" stroke-width="1" stroke-dasharray="5 5" opacity="0.5"/>`;
+    s += `<line x1="${padL - 4}" y1="${ly}" x2="${padL}" y2="${ly}" stroke="${l.c}"/>`;
+    s += `<text x="${padL - 8}" y="${(y(l.v) + 3).toFixed(1)}" text-anchor="end" fill="${l.c}" font-size="10">${l.v}</text>`;
   }
   const pts = data.map((v, i) => `${x(i).toFixed(1)},${y(v).toFixed(1)}`).join(' ');
-  s += `<polyline points="${pts}" fill="none" stroke="#3B9DFF" stroke-width="1.6"/>`;
-  s += `<text class="lbl" x="${W - padR}" y="${padT + 6}" text-anchor="end" fill="#8B98A5" font-size="9">峰值 ${num(Math.max(...data), 1)}</text>`;
+  s += `<polygon points="${x(0).toFixed(1)},${baseline} ${pts} ${x(n - 1).toFixed(1)},${baseline}" fill="#3B9DFF" fill-opacity="0.08"/>`;
+  s += `<polyline points="${pts}" fill="none" stroke="#55B2FF" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>`;
+  s += `<circle cx="${x(n - 1).toFixed(1)}" cy="${y(data[n - 1]).toFixed(1)}" r="3" fill="#55B2FF" stroke="#14202B" stroke-width="1.5"/>`;
   s += `</svg>`;
   host.innerHTML = s;
 }
@@ -1996,6 +1906,7 @@ function renderFooter() {
 }
 
 function toggleDrawer(on) {
+  if (!$('drawer')) return;
   $('drawer').hidden = !on;
   if (on) renderMethod();
 }
